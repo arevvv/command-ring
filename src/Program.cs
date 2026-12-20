@@ -1,0 +1,258 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Interop;
+using Forms = System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("Кольцо команд")]
+[assembly: System.Reflection.AssemblyProduct("Кольцо команд")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+
+namespace CommandRing
+{
+    internal static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
+#if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa")
+            {
+                Validation.Run(args[1]);
+                return;
+            }
+#endif
+            using (var identity = WindowsIdentity.GetCurrent())
+            using (var mutex = new Mutex(true, @"Local\CommandRing." + identity.User.Value, out bool first))
+            {
+                if (!first)
+                {
+                    MessageBox.Show("Кольцо уже запущено. Его значок находится возле часов.", "Кольцо команд",
+                        MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                using (var controller = new TrayController(app))
+                {
+                    controller.Start();
+                    app.Run();
+                }
+            }
+        }
+    }
+
+    internal sealed class TrayController : IDisposable
+    {
+        readonly Application app;
+        readonly RingStore store;
+        HwndSource sink;
+        Forms.NotifyIcon tray;
+        Forms.ContextMenuStrip trayMenu;
+        Icon glyph;
+        RingConfig config;
+        RingWindow ring;
+        SettingsWindow settings;
+        int registeredId;
+        MouseInput mouse;
+        Trigger trigger;
+        bool busy, disposed;
+        bool TriggerActive => trigger.IsMouse ? mouse != null && mouse.Active : registeredId != 0;
+
+        internal TrayController(Application app)
+        {
+            this.app=app;
+            store=new RingStore(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CommandRing"));
+        }
+
+        internal void Start()
+        {
+            config=store.Load(out bool recovered);
+            sink=CreateSink();
+            sink.AddHook(Messages);
+            mouse=new MouseInput(app.Dispatcher,Toggle);
+            if(Trigger.Parse(config.Hotkey,out trigger))
+            {
+                config.Hotkey=trigger.Display;
+                if(trigger.IsMouse) { if(mouse.Ensure()) mouse.Configure(trigger); }
+                else if(Native.TryRegister(sink.Handle,1,trigger.Display)) registeredId=1;
+            }
+            glyph=CreateGlyph();
+            trayMenu=new Forms.ContextMenuStrip();
+            trayMenu.Items.Add("Открыть кольцо",null,(_,__)=>Toggle(false));
+            trayMenu.Items.Add("Настройки…",null,(_,__)=>ShowSettings());
+            trayMenu.Items.Add(new Forms.ToolStripSeparator());
+            trayMenu.Items.Add("Выход",null,(_,__)=>app.Shutdown());
+            tray=new Forms.NotifyIcon {Visible=true,Icon=glyph,ContextMenuStrip=trayMenu};
+            tray.DoubleClick+=(_,__)=>Toggle(false);
+            Tooltip();
+            if(!TriggerActive)
+                Tell("Не удалось подключить сочетание. Откройте настройки через значок возле часов.");
+            else if(recovered)
+                Tell("Не удалось прочитать настройки. Использую значения по умолчанию.");
+        }
+
+        internal static HwndSource CreateSink() =>
+            new HwndSource(new HwndSourceParameters("CommandRingHotkey")
+            { ParentWindow = new IntPtr(-3), WindowStyle=0, Width=0, Height=0 });
+
+        void Tooltip() => tray.Text=!TriggerActive ? "Кольцо команд · вызов недоступен" : "Кольцо команд · " + config.Hotkey;
+
+        IntPtr Messages(IntPtr hwnd,int message,IntPtr wp,IntPtr lp,ref bool handled)
+        {
+            if(message==Native.HotkeyMessage && wp.ToInt64()==registeredId && registeredId!=0)
+            {
+                handled=true;
+                Toggle(true);
+            }
+            return IntPtr.Zero;
+        }
+
+        void Toggle(bool hotkey) => Toggle(hotkey?Native.CaptureForeground():default(Native.Foreground));
+
+        void Toggle(Native.Foreground target)
+        {
+            if(ring!=null) {ring.Dismiss();return;}
+            if(busy || disposed || settings!=null) return;
+            var popup=new RingWindow(config.Slots,Native.Cursor(),target.Valid);
+            popup.Picked=(window,index)=>Dispatch(window,config.Slots[index],target);
+            popup.Closed+=(_,__)=>
+            {
+                if(ring!=popup)return;
+                ring=null;
+                mouse.StopOutside();
+            };
+            ring=popup; popup.Display();
+            if(ring==popup && Native.GetWindowRect(popup.Handle,out PixelRect rect))
+                mouse.WatchOutside(rect,()=>{if(ring==popup) popup.Dismiss();});
+        }
+
+        async void Dispatch(RingWindow menu,Slot slot,Native.Foreground target)
+        {
+            if(busy || disposed || slot.Kind=="off") return;
+            busy=true;
+            mouse.SetEnabled(false);
+            try
+            {
+                switch(slot.Kind)
+                {
+                    case "key":
+                        if(!Rules.Keys.TryGetValue(slot.Value,out var key)) return;
+                        Native.RestoreFromRing(menu.Handle,target);
+                        await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
+                        if (!disposed && !await Native.SendShortcut(target,key))
+                            Tell("Сочетание не отправлено. Вызовите кольцо из нужного окна.");
+                        break;
+                    case "app":
+                        await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
+                        if (disposed) return;
+                        if (!Rules.AppPath(slot.Value,true,out string path)) {Tell("Программа недоступна. Укажите другой файл .exe в настройках.");break;}
+                        using (Process.Start(new ProcessStartInfo(path){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(path)})) { }
+                        break;
+                    case "url":
+                        await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
+                        if (disposed) return;
+                        if (!Rules.Url(slot.Value,out string url)) {Tell("Разрешены только корректные HTTPS-ссылки.");break;}
+                        using (Process.Start(new ProcessStartInfo(url){UseShellExecute=true})) { }
+                        break;
+                }
+            }
+            catch(Exception e) when (e is Win32Exception || e is IOException || e is UnauthorizedAccessException || e is InvalidOperationException)
+            {Tell("Не удалось выполнить команду. Проверьте её настройки.");}
+            finally{busy=false;if(!disposed && settings==null)mouse.SetEnabled(true);}
+        }
+
+        void ShowSettings()
+        {
+            ring?.Dismiss();
+            if(settings!=null){settings.Activate();return;}
+            mouse.SetEnabled(false);
+            settings=new SettingsWindow(config,TriggerActive,Save);
+            settings.Closed+=(_,__)=>{settings=null;if(!disposed && !busy)mouse.SetEnabled(true);};
+            settings.Show();
+        }
+
+        string Save(RingConfig next)
+        {
+            if(!Rules.Validate(next,true,out string error) || !Trigger.Parse(next.Hotkey,out var parsed)) return error;
+            next.Hotkey=parsed.Display;
+            int candidate=0;
+            if(parsed.IsMouse)
+            {
+                if(!mouse.Ensure())return "Windows не подключила кнопку мыши. Прежняя привязка не изменилась.";
+            }
+            else if(registeredId==0 || next.Hotkey!=config.Hotkey)
+            {
+                candidate=registeredId==1?2:1;
+                if(!Native.TryRegister(sink.Handle,candidate,next.Hotkey))
+                    return "Это сочетание занято. Прежняя привязка не изменилась.";
+            }
+            try {store.Save(next);}
+            catch(Exception e) when(e is IOException || e is UnauthorizedAccessException || e is System.Runtime.Serialization.SerializationException)
+            {
+                if(candidate!=0) Native.UnregisterHotKey(sink.Handle,candidate);
+                mouse.Configure(trigger);
+                return "Windows не сохранила настройки. Прежние команды не изменились.";
+            }
+            if(candidate!=0)
+            {
+                if(registeredId!=0) Native.UnregisterHotKey(sink.Handle,registeredId);
+                registeredId=candidate;
+            }
+            if(parsed.IsMouse && registeredId!=0)
+            {Native.UnregisterHotKey(sink.Handle,registeredId);registeredId=0;}
+            mouse.Configure(parsed);
+            trigger=parsed;
+            config=next;Tooltip();return null;
+        }
+
+        void Tell(string description)
+        {
+            if(!disposed && tray!=null)tray.ShowBalloonTip(2200,"Кольцо команд",description,Forms.ToolTipIcon.Info);
+        }
+
+        [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+
+        internal static Icon CreateGlyph()
+        {
+            using(var image=new Bitmap(32,32))
+            using(var draw=Graphics.FromImage(image))
+            using(var back=new SolidBrush(Color.FromArgb(31,32,42)))
+            using(var violet=new Pen(Color.FromArgb(184,151,248),2.0f))
+            using(var dot=new SolidBrush(Color.FromArgb(221,207,250)))
+            {
+                draw.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                draw.FillEllipse(back,1,1,30,30); draw.DrawEllipse(violet,6,6,20,20);
+                for(int i=0;i<8;i++)
+                {
+                    double a=i*Math.PI/4; float x=16+(float)Math.Sin(a)*10, y=16+(float)Math.Cos(a)*10;
+                    draw.FillEllipse(dot,x-1.6f,y-1.6f,3.2f,3.2f);
+                }
+                var h=image.GetHicon();
+                try {return (Icon)Icon.FromHandle(h).Clone();}
+                finally {DestroyIcon(h);}
+            }
+        }
+
+        public void Dispose()
+        {
+            if(disposed)return;disposed=true;
+            if(tray!=null){tray.Visible=false;tray.Dispose();}
+            trayMenu?.Dispose();glyph?.Dispose();mouse?.Dispose();
+            if(sink!=null)
+            {
+                if(registeredId!=0)Native.UnregisterHotKey(sink.Handle,registeredId);
+                sink.Dispose();
+            }
+        }
+    }
+}
