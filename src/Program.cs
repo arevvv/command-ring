@@ -24,6 +24,11 @@ namespace CommandRing
         {
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa-settings")
+            {
+                SettingsValidation.Run(args[1]);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--qa")
             {
                 Validation.Run(args[1]);
@@ -110,7 +115,8 @@ namespace CommandRing
             if(message==Native.HotkeyMessage && wp.ToInt64()==registeredId && registeredId!=0)
             {
                 handled=true;
-                Toggle(true);
+                if(settings!=null) settings.AcceptRegisteredTrigger(trigger.Display);
+                else Toggle(true);
             }
             return IntPtr.Zero;
         }
@@ -121,7 +127,7 @@ namespace CommandRing
         {
             if(ring!=null) {ring.Dismiss();return;}
             if(busy || disposed || settings!=null) return;
-            var popup=new RingWindow(config.Slots,Native.Cursor(),target.Valid);
+            var popup=new RingWindow(config.Slots,Native.Cursor(),target.Valid,SettingsTheme.Resolve(config.Theme));
             popup.Picked=(window,index)=>Dispatch(window,config.Slots[index],target);
             popup.Closed+=(_,__)=>
             {
@@ -144,10 +150,10 @@ namespace CommandRing
                 switch(slot.Kind)
                 {
                     case "key":
-                        if(!Rules.Keys.TryGetValue(slot.Value,out var key)) return;
+                        if(!ActionShortcut.Parse(slot.Value,out var shortcut) || shortcut.Conflicts(trigger)) return;
                         Native.RestoreFromRing(menu.Handle,target);
                         await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
-                        if (!disposed && !await Native.SendShortcut(target,key))
+                        if (!disposed && settings==null && !await Native.SendShortcut(target,shortcut,trigger,()=>!disposed && settings==null))
                             Tell("Сочетание не отправлено. Вызовите кольцо из нужного окна.");
                         break;
                     case "app":

@@ -17,7 +17,7 @@ namespace CommandRing
         internal Action<RingWindow, int> Picked;
         internal IntPtr Handle => new WindowInteropHelper(this).Handle;
 
-        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands)
+        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null)
         {
             this.pointer = pointer;
             Title = "Кольцо команд";
@@ -29,7 +29,7 @@ namespace CommandRing
             Background = Brushes.Transparent;
             ShowInTaskbar = false;
             Topmost = true;
-            surface = new RingSurface(slots, keyCommands) { Width = Side, Height = Side };
+            surface = new RingSurface(slots, keyCommands, theme) { Width = Side, Height = Side };
             System.Windows.Automation.AutomationProperties.SetName(surface,
                 "Кольцо команд. Стрелки выбирают сектор, Enter выполняет, Esc закрывает.");
             var box = new Viewbox { Child = surface, Stretch = Stretch.Uniform };
@@ -77,33 +77,56 @@ namespace CommandRing
     {
         const double C = RingWindow.Side / 2d;
         const double Inner = 52, Outer = 157;
-        readonly Slot[] slots;
-        readonly bool keyCommands;
-        int hover = -1, press = -1;
+        Slot[] slots;
+        readonly bool keyCommands, settingsPreview;
+        SettingsTheme theme;
+        Pen outerLine, focusLine;
+        int hover = -1, press = -1, selected = -1;
         bool armed, keyboard;
         internal Action<int> Pick;
 
-        static Brush Paint(byte r, byte g, byte b)
-        {
-            var bsh = new SolidColorBrush(Color.FromRgb(r,g,b)); bsh.Freeze(); return bsh;
-        }
-        static readonly Brush Back = Paint(19,20,27), Ring = Paint(37,39,49),
-            Accent = Paint(85,62,139), AccentLight = Paint(207,187,255),
-            Text = Paint(242,240,249), Dim = Paint(174,172,189), Disabled = Paint(119,119,135),
-            Boundary = Paint(56,58,74), Core = Paint(29,30,40);
-        static readonly Pen OuterLine = new Pen(Boundary,1.05), FocusLine = new Pen(AccentLight,1.1);
         static readonly FontFamily Segoe = new FontFamily("Segoe UI");
         static readonly StreamGeometry[] Sectors = new StreamGeometry[8];
 
         static RingSurface()
         {
-            OuterLine.Freeze();
-            FocusLine.Freeze();
             for (int i = 0; i < 8; i++) Sectors[i] = MakeSector(i);
         }
 
-        internal RingSurface(Slot[] slots, bool keys)
-        { this.slots=slots; keyCommands=keys; Focusable=true; SnapsToDevicePixels=true; }
+        internal RingSurface(Slot[] slots, bool keys, SettingsTheme theme = null, bool settingsPreview = false)
+        {
+            this.slots=slots; keyCommands=keys; this.settingsPreview=settingsPreview;
+            Focusable=true; SnapsToDevicePixels=true;
+            SetTheme(theme);
+        }
+
+        internal void SetTheme(SettingsTheme value)
+        {
+            theme=value??SettingsTheme.Resolve(SettingsTheme.Graphite);
+            outerLine=new Pen(theme.RingBorder,1.05); outerLine.Freeze();
+            focusLine=new Pen(theme.RingOnPick,1.25); focusLine.Freeze();
+            InvalidateVisual();
+        }
+
+        internal void UpdateSlots(Slot[] value)
+        {
+            slots=value;
+            InvalidateVisual();
+        }
+
+        internal void SetSelected(int index)
+        {
+            if(!settingsPreview || selected==index) return;
+            selected=index>=0 && index<slots.Length ? index : -1;
+            InvalidateVisual();
+        }
+
+        void PreviewSelect(int index)
+        {
+            if(index<0 || index>=slots.Length) return;
+            SetSelected(index);
+            Pick?.Invoke(index);
+        }
 
         internal static Point Polar(double angle, double radius)
         {
@@ -145,20 +168,25 @@ namespace CommandRing
         {
             base.OnRender(dc);
             var center=new Point(C,C);
-            dc.DrawEllipse(Back,OuterLine,center,164,164);
-            dc.DrawEllipse(Core,null,center,Inner-3,Inner-3);
-            dc.DrawEllipse(null,OuterLine,center,Inner-2,Inner-2);
+            dc.DrawEllipse(theme.RingBack,outerLine,center,164,164);
+            dc.DrawEllipse(theme.RingCore,null,center,Inner-3,Inner-3);
+            dc.DrawEllipse(null,outerLine,center,Inner-2,Inner-2);
             for (int i=0;i<8;i++)
             {
-                bool active = i == hover && Enabled(i);
-                dc.DrawGeometry(active ? Accent : Ring,active ? FocusLine : null,Sectors[i]);
+                bool enabled=Enabled(i);
+                bool active=settingsPreview ? i==selected : i==hover && enabled;
+                bool previewHover=settingsPreview && i==hover;
+                dc.DrawGeometry(active ? theme.RingPick : previewHover ? theme.RingHover : theme.RingSector,
+                    active ? focusLine : null,Sectors[i]);
                 var mark=Polar(i*45,109);
-                var color=Enabled(i) ? active ? Brushes.White : Text : Disabled;
-                DrawSymbol(dc,slots[i],new Point(mark.X,mark.Y-11),active ? AccentLight : Dim);
+                var color=active ? theme.RingOnPick : enabled ? theme.Text : theme.RingDisabled;
+                var icon=active ? theme.RingOnPick : enabled ? theme.RingDim : theme.RingDisabled;
+                DrawSymbol(dc,slots[i],new Point(mark.X,mark.Y-11),icon);
                 DrawText(dc,slots[i].Label,mark.X,mark.Y+15,active ? 11.6 : 11.1,color,82,true);
             }
-            DrawText(dc,hover >= 0 && !Enabled(hover) ? "Недоступно" : "Команды",C,C-8,11.8,Text,86,true);
-            DrawText(dc,"Esc · закрыть",C,C+11,8.8,Dim,87,false);
+            string title=settingsPreview ? "Секторы" : hover >= 0 && !Enabled(hover) ? "Недоступно" : "Команды";
+            DrawText(dc,title,C,C-8,11.8,theme.Text,86,true);
+            DrawText(dc,settingsPreview ? "Выберите" : "Esc · закрыть",C,C+11,8.8,theme.RingDim,87,false);
         }
 
         void DrawText(DrawingContext dc,string text,double x,double y,double size,Brush ink,double width,bool bold)
@@ -191,10 +219,15 @@ namespace CommandRing
                 case "Ctrl+V": Rect(-7,-6,14,14); Rect(-3,-9,6,5); Line(-3,1,3,1); break;
                 case "Ctrl+F": dc.DrawEllipse(null,pen,new Point(x-2,y-2),5.5,5.5); Line(2,2,8,8); break;
                 case "Ctrl+A": Rect(-7,-7,14,14); Line(-4,-2,4,-2); Line(-4,2,4,2); break;
-                default:
+                case "Ctrl+Z":
+                case "Ctrl+Y":
                     Line(-8,-1,0,-1); Line(-8,-1,-3,-6); Line(-8,-1,-3,4);
                     dc.DrawGeometry(null,pen,Geometry.Parse(string.Format(CultureInfo.InvariantCulture,
                         "M{0},{1} C{2},{1} {2},{3} {0},{3}",x,y-1,x+10,y+6))); break;
+                default:
+                    Rect(-8,-5,16,10);
+                    Line(-5,-1,-4,-1); Line(-0.5,-1,0.5,-1); Line(4,-1,5,-1);
+                    Line(-3,2,3,2); break;
             }
         }
 
@@ -204,7 +237,7 @@ namespace CommandRing
             keyboard=false;
             int hit=Hit(e.GetPosition(this));
             if (hit!=hover) { hover=hit; InvalidateVisual(); }
-            Cursor=Enabled(hit) || hit == -2 ? Cursors.Hand : Cursors.Arrow;
+            Cursor=(settingsPreview ? hit>=0 : Enabled(hit) || hit==-2) ? Cursors.Hand : Cursors.Arrow;
         }
 
         protected override void OnMouseLeave(MouseEventArgs e)
@@ -227,6 +260,7 @@ namespace CommandRing
         void PressAt(Point point)
         {
             press=Hit(point); armed=true;
+            if(settingsPreview && press>=0) Focus();
         }
 
         void ReleaseAt(Point point)
@@ -234,7 +268,8 @@ namespace CommandRing
             int hit=Hit(point);
             bool click=armed && press==hit; armed=false;
             if (!click) return;
-            if (hit<0) Pick?.Invoke(-1);
+            if (settingsPreview) PreviewSelect(hit);
+            else if (hit<0) Pick?.Invoke(-1);
             else if (Enabled(hit)) Pick?.Invoke(hit);
         }
 
@@ -243,12 +278,32 @@ namespace CommandRing
 #endif
 
         protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
-        { base.OnMouseRightButtonUp(e); e.Handled=true; Pick?.Invoke(-1); }
+        {
+            base.OnMouseRightButtonUp(e);
+            if(!settingsPreview) { e.Handled=true; Pick?.Invoke(-1); }
+        }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
             if (e.IsRepeat) return;
+            if(settingsPreview)
+            {
+                var previewKey=e.Key;
+                if(previewKey>=Key.D1 && previewKey<=Key.D8)
+                    PreviewSelect((int)previewKey-(int)Key.D1);
+                else if(previewKey==Key.Left || previewKey==Key.Up || previewKey==Key.Right || previewKey==Key.Down)
+                {
+                    int direction=previewKey==Key.Left || previewKey==Key.Up ? -1 : 1;
+                    int index=selected<0 ? (direction>0?0:7) : (selected+direction+8)%8;
+                    PreviewSelect(index);
+                }
+                else if(previewKey==Key.Enter || previewKey==Key.Space)
+                    PreviewSelect(selected);
+                else return; // Normal Tab/Shift+Tab traversal in settings.
+                e.Handled=true;
+                return;
+            }
             int key=(int)e.Key;
             if (key >= (int)Key.D1 && key <= (int)Key.D8)
             {

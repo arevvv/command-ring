@@ -1,139 +1,671 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shapes;
 
 namespace CommandRing
 {
     internal sealed class SettingsWindow : Window
     {
-        static readonly Brush Back = (Brush)new BrushConverter().ConvertFromString("#1B1C24");
-        static readonly Brush Text = (Brush)new BrushConverter().ConvertFromString("#EEEFF5");
-        static readonly Brush Muted = (Brush)new BrushConverter().ConvertFromString("#BABCCC");
-        static readonly Brush Accent = (Brush)new BrushConverter().ConvertFromString("#BB9AF7");
-        static readonly string[] Kinds = { "app", "url", "key", "off" };
-        static readonly string[] TypeLabels = { "Программа", "HTTPS-ссылка", "Сочетание", "Пусто" };
-        readonly TextBox hotkeys;
-        readonly TextBlock error;
-        readonly StackPanel rows;
-        readonly EditRow[] controls = new EditRow[8];
+        static readonly string[] Kinds={ "app","url","key","off" };
+        static readonly string[] TypeLabels={ "Программа","HTTPS-ссылка","Сочетание","Пусто" };
+        const string CustomAction="Своя комбинация…";
+        const string ReadyHint="Клавиша, сочетание, боковая кнопка или нажатие колёсика.";
+        const string RecordHint="Esc отменит запись. Левая и правая кнопки не назначаются.";
+        readonly TextBlock hotkeyText, hotkeyHint, editCue, error, footerHint, selectedTag, editorHint, valueLabel;
+        readonly Button captureButton, actionCaptureButton, saveButton, browse;
+        readonly Button[] themeButtons=new Button[5];
+        static readonly string[] ThemeIds={SettingsTheme.Graphite,SettingsTheme.Lilac,SettingsTheme.Cyberpunk,SettingsTheme.Emerald,SettingsTheme.Amber};
+        static readonly string[] ThemeNames={"Графит","Лаванда","Киберпанк","Изумруд","Янтарь"};
+        readonly TextBlock actionCaptureText,actionCaptureHint;
+        readonly StackPanel actionCaptureGroup;
+        readonly Ellipse captureStatus;
+        readonly TextBox name, value;
+        readonly ComboBox kind, key;
+        readonly Grid valueEditors;
+        readonly StackPanel valueGroup;
+        readonly RingSurface ring;
+        readonly string originalBinding;
         readonly Func<RingConfig,string> save;
+        SectorDraft[] sectors;
+        Slot[] previews;
+        string binding, themeId;
+        int selected;
+        bool capturing, actionRecording, customArming, assigning;
+        Key awaitingRelease=Key.None;
 
-        internal SettingsWindow(RingConfig config, bool hotkeyActive, Func<RingConfig,string> save)
+        internal SettingsWindow(RingConfig config,bool hotkeyActive,Func<RingConfig,string> save)
         {
             this.save=save;
+            originalBinding=config.Hotkey;
             Title="Кольцо команд · Настройки";
-            Width=710; Height=575; MinWidth=590; MinHeight=460;
-            WindowStartupLocation=WindowStartupLocation.CenterScreen; Background=Back;
-            var root=new DockPanel {Margin=new Thickness(22)};
-            var top=new StackPanel();
-            top.Children.Add(Label("Кольцо команд",22,Text));
-            top.Children.Add(Label("Восемь секторов по часовой стрелке, начиная сверху.",12,Muted));
-            var hot=new StackPanel {Orientation=Orientation.Horizontal, Margin=new Thickness(0,12,0,10)};
-            hot.Children.Add(new TextBlock {Text="Вызов кольца:",Foreground=Text,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,10,0)});
-            hotkeys=new TextBox {Text=config.Hotkey,MinWidth=185,MinHeight=28,MaxLength=55,VerticalContentAlignment=VerticalAlignment.Center};
-            System.Windows.Automation.AutomationProperties.SetName(hotkeys,"Сочетание или кнопка вызова");
-            hot.Children.Add(hotkeys);
-            top.Children.Add(hot);
-            top.Children.Add(Label("Например: Ctrl+Shift+K, Alt+F9, Mouse4, Alt+Mouse5 или Shift+Middle.",11,Muted));
-            if(!hotkeyActive) top.Children.Add(Label("Сочетание занято. Выберите другое либо открывайте кольцо из трея.",12,Accent));
-            DockPanel.SetDock(top,Dock.Top); root.Children.Add(top);
+            Width=860; Height=650; MinWidth=640; MinHeight=520;
+            WindowStartupLocation=WindowStartupLocation.CenterScreen; FontFamily=new FontFamily("Segoe UI"); FontSize=13;
+            UseLayoutRounding=true; SnapsToDevicePixels=true;
+            SourceInitialized+=(_,__)=>UpdateNativeTheme();
 
-            var footer=new StackPanel();
-            footer.Children.Add(Label("Mouse4 и Mouse5 — боковые кнопки; Middle — колёсико с модификатором. Выбранная мышиная связка заменяет обычное действие этой кнопки только при точном совпадении.",11,Muted));
-            error=Label("",12,Accent); error.Margin=new Thickness(0,4,0,8); footer.Children.Add(error);
-            var buttons=new StackPanel {Orientation=Orientation.Horizontal, HorizontalAlignment=HorizontalAlignment.Right};
-            buttons.Children.Add(Button("По умолчанию",() => Set(RingConfig.Defaults())));
-            buttons.Children.Add(Button("Отмена",Close));
-            buttons.Children.Add(Button("Сохранить",TrySave));
-            footer.Children.Add(buttons);
-            DockPanel.SetDock(footer,Dock.Bottom); root.Children.Add(footer);
+            var root=new Grid();
+            Ref(root,Panel.BackgroundProperty,"Window");
+            root.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+            root.RowDefinitions.Add(new RowDefinition());
+            root.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
 
-            rows=new StackPanel();
-            root.Children.Add(new ScrollViewer {Content=rows, VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+            var header=new Grid {Margin=new Thickness(25,18,25,15)};
+            header.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(46)});
+            header.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(0.82,GridUnitType.Star)});
+            header.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1.18,GridUnitType.Star)});
+            var tile=new Border {Width=38,Height=38,CornerRadius=new CornerRadius(10),BorderThickness=new Thickness(1),
+                HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center};
+            Ref(tile,Border.BackgroundProperty,"Active"); Ref(tile,Border.BorderBrushProperty,"Line");
+            tile.Child=RingMark(); header.Children.Add(tile);
+            var identity=new StackPanel {VerticalAlignment=VerticalAlignment.Center};
+            identity.Children.Add(Label("Кольцо команд",23,"Text",FontWeights.SemiBold));
+            identity.Children.Add(Label("Настройки меню быстрого доступа",12,"Muted"));
+            Place(header,identity,1);
+            var themes=new WrapPanel {Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,
+                HorizontalAlignment=HorizontalAlignment.Right};
+            var themeLabel=Label("Тема",12,"Muted"); themeLabel.VerticalAlignment=VerticalAlignment.Center;
+            themeLabel.Margin=new Thickness(0,0,6,0); themes.Children.Add(themeLabel);
+            for(int i=0;i<ThemeIds.Length;i++)
+            {
+                string id=ThemeIds[i];
+                var button=MakeButton(ThemeNames[i],()=>SetTheme(id));
+                button.Padding=new Thickness(9,4,9,4);button.MinHeight=30;button.Margin=new Thickness(4,2,0,2);
+                themeButtons[i]=button;themes.Children.Add(button);
+            }
+            Place(header,themes,2); root.Children.Add(header);
+
+            var body=new StackPanel {Margin=new Thickness(25,0,25,2)};
+            var scroller=new ScrollViewer {Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,CanContentScroll=false};
+            Grid.SetRow(scroller,1); root.Children.Add(scroller);
+
+            var hotCard=new Grid {Margin=new Thickness(15,13,15,12)};
+            hotCard.ColumnDefinitions.Add(new ColumnDefinition());
+            hotCard.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            var hotCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
+            hotCopy.Children.Add(Label("Вызов кольца",15,"Text",FontWeights.SemiBold));
+            hotkeyHint=Label(ReadyHint,12,"Muted"); hotkeyHint.Margin=new Thickness(0,4,0,0);
+            AutomationProperties.SetLiveSetting(hotkeyHint,AutomationLiveSetting.Polite);
+            hotCopy.Children.Add(hotkeyHint); hotCard.Children.Add(hotCopy);
+            var hotFace=new DockPanel {LastChildFill=true};
+            captureStatus=new Ellipse {Width=7,Height=7,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,9,0)};
+            DockPanel.SetDock(captureStatus,Dock.Left); hotFace.Children.Add(captureStatus);
+            editCue=Label("Изменить",11,"Quiet"); editCue.VerticalAlignment=VerticalAlignment.Center; editCue.Margin=new Thickness(9,0,0,0);
+            DockPanel.SetDock(editCue,Dock.Right); hotFace.Children.Add(editCue);
+            hotkeyText=Label("",13,"Text",FontWeights.SemiBold); hotkeyText.TextWrapping=TextWrapping.NoWrap; hotFace.Children.Add(hotkeyText);
+            captureButton=MakeButton(hotFace,ArmCapture);
+            captureButton.Width=216; captureButton.Height=40; captureButton.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            captureButton.ToolTip="Нажмите, чтобы записать новую кнопку или комбинацию";
+            Place(hotCard,captureButton,1);
+            body.Children.Add(Card(hotCard));
+
+            var columns=new Grid {Margin=new Thickness(0,13,0,0)};
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(0.9,GridUnitType.Star)});
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(12)});
+            columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1.1,GridUnitType.Star)});
+            var map=new StackPanel {Margin=new Thickness(17,14,17,13)};
+            var mapHead=new Grid();
+            mapHead.ColumnDefinitions.Add(new ColumnDefinition());
+            mapHead.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            mapHead.Children.Add(Label("Секторы",16,"Text",FontWeights.SemiBold));
+            var mapTag=Label("01–08",11,"Accent",FontWeights.SemiBold); mapTag.VerticalAlignment=VerticalAlignment.Center;
+            mapTag.FontFamily=new FontFamily("Consolas"); Place(mapHead,mapTag,1); map.Children.Add(mapHead);
+            var mapInfo=Label("Нажмите на сектор, чтобы изменить команду.",12,"Muted");
+            mapInfo.Margin=new Thickness(0,3,0,4); map.Children.Add(mapInfo);
+            ring=new RingSurface(config.Slots,true,SettingsTheme.Resolve(config.Theme),settingsPreview:true)
+                {Width=RingWindow.Side,Height=RingWindow.Side};
+            ring.Pick=SelectSector;
+            AutomationProperties.SetName(ring,"Выбор сектора кольца. Стрелки или цифры от 1 до 8 выбирают сектор для редактирования.");
+            var view=new Viewbox {Child=ring,Stretch=Stretch.Uniform,MaxWidth=282,Height=282,
+                HorizontalAlignment=HorizontalAlignment.Stretch};
+            map.Children.Add(view);
+            var mapFoot=Label("Стрелки и клавиши 1–8 тоже выбирают сектор",11,"Quiet");
+            mapFoot.TextAlignment=TextAlignment.Center; mapFoot.Margin=new Thickness(0,5,0,0);
+            map.Children.Add(mapFoot);
+            columns.Children.Add(Card(map));
+
+            var editor=new StackPanel {Margin=new Thickness(17,14,17,13)};
+            var editHead=new Grid();
+            editHead.ColumnDefinitions.Add(new ColumnDefinition());
+            editHead.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            editHead.Children.Add(Label("Настройка сектора",16,"Text",FontWeights.SemiBold));
+            var badge=new Border {Padding=new Thickness(8,3,8,3),CornerRadius=new CornerRadius(5),VerticalAlignment=VerticalAlignment.Center};
+            Ref(badge,Border.BackgroundProperty,"Active");
+            selectedTag=Label("",11,"Accent",FontWeights.SemiBold); selectedTag.FontFamily=new FontFamily("Consolas");
+            AutomationProperties.SetLiveSetting(selectedTag,AutomationLiveSetting.Polite);
+            badge.Child=selectedTag; Place(editHead,badge,1); editor.Children.Add(editHead);
+            var context=Label("Название, тип и команда для выбранной позиции.",12,"Muted");
+            context.Margin=new Thickness(0,3,0,12); editor.Children.Add(context);
+
+            name=new TextBox {MaxLength=18,MinHeight=36}; RefStyle(name,typeof(TextBox));
+            AutomationProperties.SetName(name,"Название выбранного сектора");
+            editor.Children.Add(FieldGroup("Название",name,0));
+
+            kind=new ComboBox {ItemsSource=TypeLabels,MinHeight=36}; RefStyle(kind,typeof(ComboBox));
+            AutomationProperties.SetName(kind,"Тип команды выбранного сектора");
+            editor.Children.Add(FieldGroup("Действие",kind,11));
+
+            valueEditors=new Grid();
+            var valueDock=new DockPanel();
+            value=new TextBox {MaxLength=3000,MinHeight=36}; RefStyle(value,typeof(TextBox));
+            AutomationProperties.SetName(value,"Нажмите для ввода пути или адреса выбранного сектора");
+            browse=MakeButton("Выбрать…",Browse); browse.Margin=new Thickness(6,0,0,0);
+            DockPanel.SetDock(browse,Dock.Right); valueDock.Children.Add(browse); valueDock.Children.Add(value);
+            valueEditors.Children.Add(valueDock);
+            key=new ComboBox {ItemsSource=Rules.Keys.Keys.Concat(new[]{CustomAction}).ToArray(),MinHeight=36}; RefStyle(key,typeof(ComboBox));
+            AutomationProperties.SetName(key,"Клавиши команды выбранного сектора"); valueEditors.Children.Add(key);
+            valueGroup=new StackPanel {Margin=new Thickness(0,11,0,0)};
+            valueLabel=Label("Команда",12,"Muted",FontWeights.SemiBold); valueLabel.Margin=new Thickness(0,0,0,5);
+            valueGroup.Children.Add(valueLabel); valueGroup.Children.Add(valueEditors);
+            actionCaptureGroup=new StackPanel {Margin=new Thickness(0,7,0,0)};
+            actionCaptureText=Label("",13,"Text",FontWeights.SemiBold);
+            actionCaptureButton=MakeButton(actionCaptureText,ArmActionCapture);
+            actionCaptureButton.HorizontalContentAlignment=HorizontalAlignment.Left;
+            actionCaptureButton.ToolTip="Нажмите клавишу или сочетание только после запуска записи";
+            actionCaptureHint=Label("",11,"Quiet");actionCaptureHint.Margin=new Thickness(0,4,0,0);
+            AutomationProperties.SetLiveSetting(actionCaptureHint,AutomationLiveSetting.Polite);
+            actionCaptureGroup.Children.Add(actionCaptureButton);actionCaptureGroup.Children.Add(actionCaptureHint);
+            valueGroup.Children.Add(actionCaptureGroup); editor.Children.Add(valueGroup);
+            var divider=new Border {Height=1,Margin=new Thickness(0,15,0,11)};
+            Ref(divider,Border.BackgroundProperty,"Line"); editor.Children.Add(divider);
+            editorHint=Label("",12,"Quiet"); editor.Children.Add(editorHint);
+            Place(columns,Card(editor),2);
+            body.Children.Add(columns);
+
+            var footer=new Grid {Margin=new Thickness(25,9,25,16)};
+            footer.ColumnDefinitions.Add(new ColumnDefinition());
+            footer.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            var footCopy=new StackPanel {VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,13,0)};
+            error=Label("",12,"Warn"); error.Visibility=Visibility.Collapsed;
+            AutomationProperties.SetLiveSetting(error,AutomationLiveSetting.Assertive);
+            footerHint=Label("Изменения вступят в силу после сохранения",12,"Quiet");
+            footCopy.Children.Add(footerHint); footCopy.Children.Add(error); footer.Children.Add(footCopy);
+            var buttons=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
+            buttons.Children.Add(MakeButton("По умолчанию",()=>Set(RingConfig.Defaults())));
+            buttons.Children.Add(MakeButton("Отмена",Close));
+            saveButton=MakeButton("Сохранить",TrySave,true); buttons.Children.Add(saveButton);
+            foreach(Button button in buttons.Children) button.Margin=new Thickness(7,0,0,0);
+            Place(footer,buttons,1); Grid.SetRow(footer,2); root.Children.Add(footer);
             Content=root;
             Set(config);
-            PreviewKeyDown+=(_,e)=>{if(e.Key==System.Windows.Input.Key.Escape){e.Handled=true;Close();}};
+            if(!hotkeyActive) ShowError("Текущая привязка недоступна. Кольцо можно открыть из трея.");
+
+            name.TextChanged+=(_,__)=>EditorChanged();
+            value.TextChanged+=(_,__)=>EditorChanged();
+            key.SelectionChanged+=(_,__)=>ActionChoiceChanged();
+            kind.SelectionChanged+=(_,__)=>
+            {
+                if(assigning)return;
+                ReadEditor();
+                sectors[selected].Kind=kind.SelectedIndex>=0?Kinds[kind.SelectedIndex]:"off";
+                LoadEditor();
+                RefreshPreview();
+            };
+            PreviewKeyDown+=OnCaptureKey;
+            PreviewKeyUp+=(_,e)=>{if(awaitingRelease!=Key.None && ActualKey(e)==awaitingRelease){awaitingRelease=Key.None;e.Handled=true;}};
+            PreviewMouseDown+=OnCaptureMouse;
+            captureButton.LostKeyboardFocus+=(_,__)=>{if(capturing && !actionRecording) FinishCapture(null);awaitingRelease=Key.None;};
+            actionCaptureButton.LostKeyboardFocus+=(_,__)=>{if(capturing && actionRecording) FinishCapture(null);awaitingRelease=Key.None;};
+            Deactivated+=(_,__)=>{if(capturing || customArming) FinishCapture(null);awaitingRelease=Key.None;};
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
+
+        void UpdateNativeTheme()
+        {
+            var hwnd=new WindowInteropHelper(this).Handle;
+            if(hwnd==IntPtr.Zero)return;
+            int dark=themeId==SettingsTheme.Lilac?0:1;
+            if(DwmSetWindowAttribute(hwnd,20,ref dark,sizeof(int))!=0) DwmSetWindowAttribute(hwnd,19,ref dark,sizeof(int));
+        }
+
+        static void Ref(FrameworkElement e,DependencyProperty p,string color)=>e.SetResourceReference(p,"Cr"+color);
+        static void RefStyle(FrameworkElement e,object key)=>e.SetResourceReference(StyleProperty,key);
+
+        static Canvas RingMark()
+        {
+            var mark=new Canvas {Width=26,Height=26,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+            var outline=new Ellipse {Width=18,Height=18,StrokeThickness=1}; Ref(outline,Shape.StrokeProperty,"Quiet");
+            Canvas.SetLeft(outline,4);Canvas.SetTop(outline,4);mark.Children.Add(outline);
+            for(int i=0;i<8;i++)
+            {
+                double a=i*Math.PI/4;
+                var dot=new Ellipse {Width=i==0?4:3,Height=i==0?4:3};
+                Ref(dot,Shape.FillProperty,i==0?"Accent":"Muted");
+                Canvas.SetLeft(dot,13+Math.Sin(a)*9-dot.Width/2);
+                Canvas.SetTop(dot,13-Math.Cos(a)*9-dot.Height/2);mark.Children.Add(dot);
+            }
+            return mark;
+        }
+
+        static Border Card(UIElement child)
+        {
+            var card=new Border {Child=child,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(11)};
+            Ref(card,Border.BackgroundProperty,"Panel"); Ref(card,Border.BorderBrushProperty,"Line");return card;
+        }
+        static TextBlock Label(string text,double size,string color,FontWeight? weight=null)
+        {
+            var label=new TextBlock {Text=text,FontSize=size,FontWeight=weight??FontWeights.Normal,TextWrapping=TextWrapping.Wrap};
+            Ref(label,TextBlock.ForegroundProperty,color);return label;
+        }
+
+        static StackPanel FieldGroup(string label,UIElement child,double gap)
+        {
+            var panel=new StackPanel {Margin=new Thickness(0,gap,0,0)};
+            var l=Label(label,12,"Muted",FontWeights.SemiBold); l.Margin=new Thickness(0,0,0,5);
+            panel.Children.Add(l);panel.Children.Add(child);return panel;
+        }
+
+        static Button MakeButton(object content,Action click,bool primary=false)
+        {
+            var button=new Button {Content=content};
+            RefStyle(button,primary?"RingPrimary":"RingButton");
+            button.Click+=(_,__)=>click();
+            return button;
+        }
+
+        static void Place(Grid grid,UIElement child,int col) {Grid.SetColumn(child,col);grid.Children.Add(child);}
+
+        void SetTheme(string id)
+        {
+            themeId=SettingsTheme.Normalize(id);
+            var theme=SettingsTheme.Resolve(themeId);
+            var r=SettingsTheme.Make(themeId);
+            r["CrWindow"]=theme.Back; r["CrPanel"]=theme.Panel; r["CrLine"]=theme.Line;
+            r["CrText"]=theme.Text; r["CrMuted"]=theme.Muted; r["CrQuiet"]=theme.Quiet;
+            r["CrAccent"]=theme.Accent; r["CrWarn"]=theme.Warn; r["CrActive"]=theme.ActiveBack; r["CrButton"]=theme.Button;
+            Resources=r;
+            Ref(this,BackgroundProperty,"Window");
+            for(int i=0;i<ThemeIds.Length;i++) MarkTheme(themeButtons[i],themeId==ThemeIds[i]);
+            ring.SetTheme(theme);
+            UpdateNativeTheme();
+        }
+
+        static void MarkTheme(Button control,bool active)
+        {
+            Ref(control,BackgroundProperty,active?"Active":"Button"); Ref(control,BorderBrushProperty,active?"Accent":"Line");
+            Ref(control,ForegroundProperty,active?"Accent":"Text");
+            AutomationProperties.SetItemStatus(control,active?"Активная тема":"Доступная тема");
         }
 
         void Set(RingConfig config)
         {
-            hotkeys.Text=config.Hotkey; rows.Children.Clear(); error.Text="";
-            for(int i=0;i<8;i++)
+            if(capturing || customArming) FinishCapture(null);
+            binding=config.Hotkey;
+            sectors=config.Slots.Select(s=>new SectorDraft(s)).ToArray();
+            selected=0;
+            previews=sectors.Select(s=>s.AsSlot()).ToArray();
+            ring.UpdateSlots(previews);
+            ring.SetSelected(selected);
+            SetTheme(config.Theme);
+            LoadEditor();
+            UpdateCapture();
+            ShowError("");
+        }
+
+        void SelectSector(int index)
+        {
+            if(index<0 || index>=sectors.Length || index==selected)return;
+            if(capturing || customArming) FinishCapture(null);
+            ReadEditor();
+            selected=index;
+            ring.SetSelected(index);
+            LoadEditor();
+        }
+
+        void ReadEditor()
+        {
+            var current=sectors[selected];
+            current.Label=name.Text;
+            if(current.Kind=="app")current.App=value.Text;
+            if(current.Kind=="url")current.Url=value.Text;
+            if(current.Kind=="key" && key.SelectedItem is string keys && keys!=CustomAction)current.Key=keys;
+        }
+
+        void EditorChanged()
+        {
+            if(assigning)return;
+            ReadEditor();
+            RefreshPreview();
+        }
+
+        void RefreshPreview()
+        {
+            previews[selected]=sectors[selected].AsSlot();
+            ring.UpdateSlots(previews);
+        }
+
+        void LoadEditor()
+        {
+            assigning=true;
+            var s=sectors[selected];
+            try
             {
-                var row=new EditRow(i,config.Slots[i]);
-                controls[i]=row;
-                rows.Children.Add(row.Root);
+                selectedTag.Text="СЕКТОР "+(selected+1).ToString("00");
+                name.Text=s.Label; kind.SelectedIndex=Array.IndexOf(Kinds,s.Kind); key.SelectedItem=Rules.Keys.ContainsKey(s.Key)?s.Key:CustomAction;
+                value.Text=s.Kind=="app"?s.App:s.Kind=="url"?s.Url:"";
+                value.Visibility=s.Kind=="app" || s.Kind=="url"?Visibility.Visible:Visibility.Collapsed;
+                key.Visibility=s.Kind=="key"?Visibility.Visible:Visibility.Collapsed;
+                browse.Visibility=s.Kind=="app"?Visibility.Visible:Visibility.Collapsed;
+                valueGroup.Visibility=s.Kind=="off"?Visibility.Collapsed:Visibility.Visible;
+                valueLabel.Text=s.Kind=="app"?"Локальная программа":s.Kind=="url"?"HTTPS-адрес":"Сочетание клавиш";
+                editorHint.Text=s.Kind=="app"?"Выбирайте файл .exe без дополнительных аргументов.":
+                    s.Kind=="url"?"Ссылка откроется в системном браузере только по вашему нажатию.":
+                    s.Kind=="key"?"Команда отправится в окно, из которого открыли кольцо.":
+                    "Этот сектор останется видимым в кольце, но не будет выполнять команду.";
+                AutomationProperties.SetHelpText(value,valueLabel.Text);
             }
+            finally {assigning=false;}
+            UpdateActionCapture();
+        }
+
+        void Browse()
+        {
+            var picker=new Microsoft.Win32.OpenFileDialog
+            {Filter="Программы (*.exe)|*.exe",CheckFileExists=true,Multiselect=false,Title="Выберите локальную программу"};
+            if(picker.ShowDialog(this)==true)value.Text=picker.FileName;
+        }
+
+        sealed class SectorDraft
+        {
+            internal string Label,Kind,App="",Url="",Key="Ctrl+C";
+            internal SectorDraft(Slot s)
+            {
+                Label=s.Label; Kind=s.Kind;
+                if(Kind=="app")App=s.Value;
+                if(Kind=="url")Url=s.Value;
+                if(Kind=="key")Key=s.Value;
+            }
+            internal Slot AsSlot()=>new Slot(Label.Trim(),Kind,Kind=="app"?App.Trim():Kind=="url"?Url.Trim():Kind=="key"?Key:"");
+        }
+
+        bool CaptureHasFocus => (actionRecording?actionCaptureButton:captureButton).IsKeyboardFocusWithin
+#if VALIDATE
+            || testRoutedInput
+#endif
+            ;
+
+        void ArmCapture()
+        {
+            if(capturing || (!captureButton.IsKeyboardFocusWithin && !captureButton.Focus()
+#if VALIDATE
+                && !testRoutedInput
+#endif
+                ))return;
+            BeginCapture();
+        }
+
+        void BeginCapture(bool action=false)
+        {
+            actionRecording=action;
+            customArming=false;
+            capturing=true;
+            awaitingRelease=Key.None;
+            ShowError("");
+            UpdateCapture();
+        }
+
+        void FinishCapture(string next)
+        {
+            bool action=actionRecording || customArming;
+            capturing=false;
+            actionRecording=false;
+            customArming=false;
+            if(action)
+            {
+                if(next!=null)sectors[selected].Key=next;
+                LoadEditor();
+                RefreshPreview();
+            }
+            else if(next!=null)binding=next;
+            UpdateCapture();
+        }
+
+        void UpdateCapture()
+        {
+            bool global=capturing && !actionRecording;
+            hotkeyText.Text=global?"Нажмите комбинацию…":binding;
+            Ref(hotkeyText,TextBlock.ForegroundProperty,global?"Accent":"Text");
+            hotkeyHint.Text=global?RecordHint:ReadyHint;
+            Ref(hotkeyHint,TextBlock.ForegroundProperty,global?"Accent":"Muted");
+            Ref(captureStatus,Shape.FillProperty,global?"Accent":"Quiet");
+            Ref(captureButton,BackgroundProperty,global?"Active":"Button");
+            Ref(captureButton,BorderBrushProperty,global?"Accent":"Line");
+            editCue.Visibility=global?Visibility.Collapsed:Visibility.Visible;
+            saveButton.IsEnabled=!capturing && !customArming;
+            AutomationProperties.SetName(captureButton,global?"Запись кнопки или комбинации, Esc отменяет":
+                "Изменить кнопку вызова: "+binding);
+            UpdateActionCapture();
+        }
+
+        void UpdateActionCapture()
+        {
+            bool listening=actionRecording || customArming;
+            bool custom=key.SelectedItem is string option && option==CustomAction;
+            actionCaptureGroup.Visibility=key.Visibility==Visibility.Visible && (listening || custom)?Visibility.Visible:Visibility.Collapsed;
+            actionCaptureText.Text=listening?"Нажмите комбинацию…":sectors[selected].Key+"   ·   Изменить";
+            actionCaptureHint.Text=listening?"Только клавиатура. Esc отменит запись.":"Выполняется только при выборе сектора.";
+            Ref(actionCaptureText,TextBlock.ForegroundProperty,listening?"Accent":"Text");
+            Ref(actionCaptureHint,TextBlock.ForegroundProperty,listening?"Accent":"Quiet");
+            Ref(actionCaptureButton,BackgroundProperty,listening?"Active":"Button");
+            Ref(actionCaptureButton,BorderBrushProperty,listening?"Accent":"Line");
+            AutomationProperties.SetName(actionCaptureButton,listening?"Запись комбинации для сектора. Esc отменяет":
+                "Изменить комбинацию сектора: "+sectors[selected].Key);
+        }
+
+        void ArmActionCapture()
+        {
+            if(capturing || key.Visibility!=Visibility.Visible)return;
+            customArming=true;
+            UpdateCapture();
+            if(actionCaptureButton.IsKeyboardFocusWithin || actionCaptureButton.Focus()
+#if VALIDATE
+                || testRoutedInput
+#endif
+                )BeginCapture(true);
+            else FinishCapture(null);
+        }
+
+        void ActionChoiceChanged()
+        {
+            if(assigning)return;
+            if(key.SelectedItem is string selectedKey && selectedKey==CustomAction)
+            {
+                customArming=true;
+                UpdateCapture();
+                key.IsDropDownOpen=false;
+                int currentSector=selected;
+                Dispatcher.BeginInvoke(new Action(()=>
+                {
+                    bool ownsWindow=IsActive;
+#if VALIDATE
+                    ownsWindow|=testRoutedInput;
+#endif
+                    if(customArming && selected==currentSector && ownsWindow &&
+                       key.SelectedItem is string option && option==CustomAction) ArmActionCapture();
+                    else if(customArming) FinishCapture(null);
+                }),System.Windows.Threading.DispatcherPriority.Input);
+            }
+            else
+            {
+                EditorChanged();
+                UpdateActionCapture();
+            }
+        }
+
+
+        void ShowError(string message)
+        {
+            error.Text=message??"";
+            error.Visibility=string.IsNullOrEmpty(message)?Visibility.Collapsed:Visibility.Visible;
+            footerHint.Visibility=string.IsNullOrEmpty(message)?Visibility.Visible:Visibility.Collapsed;
+        }
+
+        static Key ActualKey(KeyEventArgs e)=>e.Key==Key.System?e.SystemKey:e.Key==Key.ImeProcessed?e.ImeProcessedKey:e.Key;
+        static uint Modifiers(ModifierKeys keys)=>(uint)keys & 15u;
+
+        void OnCaptureKey(object sender,KeyEventArgs e)
+        {
+            Key key=ActualKey(e);
+            if(awaitingRelease!=Key.None && key==awaitingRelease){e.Handled=true;return;}
+            if(key==Key.Escape)
+            {
+                e.Handled=true;
+                if(capturing || customArming){FinishCapture(null);awaitingRelease=key;}
+                else if(kind.IsDropDownOpen || this.key.IsDropDownOpen)
+                {kind.IsDropDownOpen=false;this.key.IsDropDownOpen=false;}
+                else Close();
+                return;
+            }
+            if(!capturing || !CaptureHasFocus || key==Key.Tab)return;
+            e.Handled=true;
+            if(e.IsRepeat || key==Key.LeftCtrl || key==Key.RightCtrl || key==Key.LeftAlt || key==Key.RightAlt ||
+               key==Key.LeftShift || key==Key.RightShift || key==Key.LWin || key==Key.RWin)return;
+            if(TryKeyboard(Modifiers(Keyboard.Modifiers),(uint)KeyInterop.VirtualKeyFromKey(key))) awaitingRelease=key;
+        }
+
+        bool TryKeyboard(uint mods,uint vk)
+        {
+            if(actionRecording)
+            {
+                if(!ActionShortcut.TryFromKeyboard(mods,vk,out var action))
+                {actionCaptureHint.Text="Выберите разрешённое сочетание клавиш. Esc отменит запись.";return false;}
+                if(Trigger.Parse(binding,out var draftTrigger) && action.Conflicts(draftTrigger))
+                {actionCaptureHint.Text="Эта комбинация уже открывает кольцо.";return false;}
+                FinishCapture(action.Display);
+                return true;
+            }
+            if(!Trigger.TryFromKeyboard(mods,vk,out var parsed))
+            {
+                hotkeyHint.Text="Эта комбинация недоступна. Попробуйте другую или нажмите Esc.";
+                return false;
+            }
+            CompleteBinding(parsed);
+            return true;
+        }
+
+        void OnCaptureMouse(object sender,MouseButtonEventArgs e)
+        {
+            if(!capturing || !CaptureHasFocus || e.ChangedButton==MouseButton.Left)return; // A click elsewhere changes focus and cancels.
+            PointerButton mouse=e.ChangedButton==MouseButton.Middle?PointerButton.Middle:
+                e.ChangedButton==MouseButton.XButton1?PointerButton.X1:
+                e.ChangedButton==MouseButton.XButton2?PointerButton.X2:PointerButton.Right;
+            e.Handled=true;
+            if(actionRecording) actionCaptureHint.Text="Для команды используйте только клавиатуру.";
+            else TryMouse(Modifiers(Keyboard.Modifiers),mouse);
+        }
+
+        bool TryMouse(uint mods,PointerButton mouse)
+        {
+            if(!Trigger.TryFromMouse(mods,mouse,out var parsed))
+            {
+                hotkeyHint.Text=mouse==PointerButton.Middle?"Эта кнопка недоступна с таким сочетанием.":
+                    "Левая и правая кнопки не назначаются.";
+                return false;
+            }
+            CompleteBinding(parsed);
+            return true;
+        }
+
+        void CompleteBinding(Trigger parsed)
+        {
+            FinishCapture(parsed.Display);
+            if(parsed.RequiresPlainMouseConfirmation && parsed.Display!=originalBinding)
+            {
+                Ref(hotkeyHint,TextBlock.ForegroundProperty,"Warn");
+                hotkeyHint.Text="Кольцо заменит обычный средний клик. Прокрутка колёсиком не изменится.";
+            }
+            if(parsed.RequiresPlainKeyConfirmation && parsed.Display!=originalBinding)
+            {
+                Ref(hotkeyHint,TextBlock.ForegroundProperty,"Warn");
+                hotkeyHint.Text="Одиночная буква или цифра перестанет печататься в других окнах, пока кольцо запущено.";
+            }
+        }
+
+        internal void AcceptRegisteredTrigger(string existing)
+        {
+            // Keep the OS registration intact: WM_HOTKEY can take precedence over WPF KeyDown.
+            if(!capturing || !IsActive || !CaptureHasFocus || !Trigger.Parse(existing,out var parsed) || parsed.IsMouse)return;
+            if(actionRecording)TryKeyboard(parsed.Mods,parsed.Key); else CompleteBinding(parsed);
         }
 
         void TrySave()
         {
-            var candidate=new RingConfig {Hotkey=hotkeys.Text.Trim(), Slots=controls.Select(x=>x.Read()).ToArray()};
+            if(capturing || customArming)return;
+            if(Trigger.Parse(binding,out var parsed) && parsed.RequiresPlainKeyConfirmation && binding!=originalBinding &&
+                MessageBox.Show(this,"Windows будет отдавать эту клавишу кольцу вместо печати в других окнах. Назначить всё равно?",
+                    "Одиночная клавиша "+binding,MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
+            if(parsed.RequiresPlainMouseConfirmation && binding!=originalBinding &&
+                MessageBox.Show(this,"Нажатие колёсика будет открывать кольцо вместо обычного среднего клика. Прокрутка колёсиком не изменится. Назначить всё равно?",
+                    "Средняя кнопка мыши",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
+            ReadEditor();
+            var candidate=new RingConfig {Hotkey=binding,Theme=themeId,Slots=sectors.Select(x=>x.AsSlot()).ToArray()};
             var message=save(candidate);
-            if(message==null) Close(); else error.Text=message;
+            if(message==null) Close(); else ShowError(message);
         }
 
-        static TextBlock Label(string text,double size,Brush ink)=>new TextBlock
-        {Text=text,FontSize=size,Foreground=ink,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,3)};
-
-        static Button Button(string label,Action action)
+#if VALIDATE
+        // QA supplies logical focus without activating a window or injecting input into the user desktop.
+        bool testRoutedInput;
+        internal void TestClickCapture()
         {
-            var b=new Button {Content=label,MinHeight=30,Padding=new Thickness(12,2,12,2),Margin=new Thickness(4,0,0,0)};
-            b.Click+=(_,__)=>action();return b;
+            testRoutedInput=true;
+            captureButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,captureButton));
         }
-
-        sealed class EditRow
+        internal bool TestRouteKey(PresentationSource source,Key key,bool down)
         {
-            internal readonly Grid Root=new Grid {Margin=new Thickness(0,3,7,3),MinHeight=29};
-            readonly ComboBox kind, key;
-            readonly TextBox name, value;
-            readonly Button browse;
-            readonly DockPanel editor;
-
-            internal EditRow(int index,Slot slot)
-            {
-                Root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(29)});
-                Root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(151)});
-                Root.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(120)});
-                Root.ColumnDefinitions.Add(new ColumnDefinition());
-                var number=Label((index+1).ToString("00"),12,Accent); number.VerticalAlignment=VerticalAlignment.Center; Root.Children.Add(number);
-                name=new TextBox {Text=slot.Label,MaxLength=18,Margin=new Thickness(0,0,6,0),VerticalContentAlignment=VerticalAlignment.Center};
-                System.Windows.Automation.AutomationProperties.SetName(name,"Название сектора "+(index+1));
-                Grid.SetColumn(name,1); Root.Children.Add(name);
-                kind=new ComboBox {ItemsSource=TypeLabels,SelectedIndex=Array.IndexOf(Kinds,slot.Kind),Margin=new Thickness(0,0,6,0)};
-                System.Windows.Automation.AutomationProperties.SetName(kind,"Тип сектора "+(index+1));
-                Grid.SetColumn(kind,2);Root.Children.Add(kind);
-                value=new TextBox {Text=slot.Kind=="key"?"":slot.Value,MaxLength=3000,VerticalContentAlignment=VerticalAlignment.Center};
-                System.Windows.Automation.AutomationProperties.SetName(value,"Адрес или программа для сектора "+(index+1));
-                key=new ComboBox {ItemsSource=Rules.Keys.Keys.ToArray(),SelectedItem=slot.Kind=="key"?slot.Value:"Ctrl+C"};
-                browse=Button("Обзор…",()=>
-                {
-                    var p=new Microsoft.Win32.OpenFileDialog
-                    { Filter="Программы (*.exe)|*.exe",CheckFileExists=true,Multiselect=false,Title="Выберите локальную программу" };
-                    if(p.ShowDialog()==true) value.Text=p.FileName;
-                });
-                editor=new DockPanel();
-                DockPanel.SetDock(browse,Dock.Right);
-                editor.Children.Add(browse); editor.Children.Add(value); editor.Children.Add(key);
-                Grid.SetColumn(editor,3); Root.Children.Add(editor);
-                kind.SelectionChanged+=(_,__)=>Refresh(); Refresh();
-            }
-
-            void Refresh()
-            {
-                string type=Selected;
-                browse.Visibility=type=="app"?Visibility.Visible:Visibility.Collapsed;
-                value.Visibility=type=="app" || type=="url"?Visibility.Visible:Visibility.Collapsed;
-                key.Visibility=type=="key"?Visibility.Visible:Visibility.Collapsed;
-            }
-            string Selected=>kind.SelectedIndex>=0?Kinds[kind.SelectedIndex]:"off";
-            internal Slot Read()
-            {
-                var type=Selected;
-                return new Slot(name.Text.Trim(),type,type=="off"?"":type=="key"?key.SelectedItem as string:value.Text.Trim());
-            }
+            var args=new KeyEventArgs(Keyboard.PrimaryDevice,source,Environment.TickCount,key)
+                {RoutedEvent=down?Keyboard.PreviewKeyDownEvent:Keyboard.PreviewKeyUpEvent};
+            (actionRecording?actionCaptureButton:captureButton).RaiseEvent(args);
+            return args.Handled;
         }
+        internal bool TestRouteMouse(MouseButton button)
+        {
+            var args=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,button)
+                {RoutedEvent=Mouse.PreviewMouseDownEvent};
+            (actionRecording?actionCaptureButton:captureButton).RaiseEvent(args);
+            return args.Handled;
+        }
+        internal void TestArmAction(){testRoutedInput=true;BeginCapture(true);}
+        internal void TestChooseCustom(){testRoutedInput=true;key.SelectedItem=CustomAction;}
+        internal bool TestActionKey(uint mods,uint vk)=>actionRecording && TryKeyboard(mods,vk);
+        internal bool TestActionListening=>capturing && actionRecording;
+        internal string TestAction=>sectors[selected].Key;
+        internal string TestActionMessage=>actionCaptureHint.Text;
+        internal void TestArm()=>BeginCapture();
+        internal void TestCancel()=>FinishCapture(null);
+        internal bool TestKey(uint mods,uint vk)=>capturing && TryKeyboard(mods,vk);
+        internal bool TestMouse(uint mods,PointerButton mouse)=>capturing && TryMouse(mods,mouse);
+        internal string TestBinding=>binding;
+        internal void TestTheme(string id)=>SetTheme(id);
+        internal string TestCurrentTheme=>themeId;
+        internal void TestSector(int value)=>SelectSector(value);
+        internal int TestSelectedIndex=>selected;
+        internal void TestSave()=>TrySave();
+        internal void TestKind(int index)=>kind.SelectedIndex=index;
+        internal void TestClickSector(int index)
+        {
+            var point=RingSurface.Polar(index*45,110);
+            ring.TestClick(point,point);
+        }
+        internal bool TestRouteRingKey(PresentationSource source,Key choice)
+        {
+            var args=new KeyEventArgs(Keyboard.PrimaryDevice,source,Environment.TickCount,choice){RoutedEvent=Keyboard.KeyDownEvent};
+            ring.RaiseEvent(args);return args.Handled;
+        }
+        internal string TestName {get=>name.Text;set=>name.Text=value;}
+        internal string TestValue {get=>value.Text;set=>this.value.Text=value;}
+        internal bool TestCapturing=>capturing;
+#endif
+
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 
@@ -8,6 +9,17 @@ namespace CommandRing
 
     internal readonly struct Trigger
     {
+        const uint Alt = 1, Control = 2, Shift = 4;
+        const uint SupportedModifiers = Alt | Control | Shift;
+
+        static readonly Dictionary<uint,string> NamedKeys = new Dictionary<uint,string>
+        {
+            [0x08]="Backspace", [0x0D]="Enter", [0x13]="Pause", [0x20]="Space",
+            [0x21]="PageUp", [0x22]="PageDown", [0x23]="End", [0x24]="Home",
+            [0x25]="Left", [0x26]="Up", [0x27]="Right", [0x28]="Down",
+            [0x2D]="Insert", [0x2E]="Delete", [0x91]="ScrollLock",
+        };
+
         internal readonly uint Mods, Key;
         internal readonly PointerButton Mouse;
         internal readonly string Display;
@@ -15,57 +27,108 @@ namespace CommandRing
         {Mods=mods; Key=key; Mouse=mouse; Display=display;}
         internal bool IsMouse => Mouse != PointerButton.None;
 
-        internal static bool Parse(string text,out Trigger binding)
+        // A bare letter or number is still legitimate, but the settings UI must warn
+        // before saving: the global shortcut replaces that ordinary typing key.
+        internal bool RequiresPlainKeyConfirmation => !IsMouse && Mods == 0 && IsTypingKey(Key);
+        internal bool RequiresPlainMouseConfirmation => Mods == 0 && Mouse == PointerButton.Middle;
+
+        static bool IsLetterOrNumber(uint key) =>
+            (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9');
+
+        static bool IsNumpadNumber(uint key) => key >= 0x60 && key <= 0x69;
+        static bool IsTypingKey(uint key) => IsLetterOrNumber(key) || IsNumpadNumber(key);
+        static bool IsFunction(uint key) => key >= 0x70 && key <= 0x87;
+
+        static string Prefix(uint mods) =>
+            ((mods & Control) != 0 ? "Ctrl+" : "") +
+            ((mods & Alt) != 0 ? "Alt+" : "") +
+            ((mods & Shift) != 0 ? "Shift+" : "");
+
+        internal static bool TryFromKeyboard(uint mods, uint virtualKey, out Trigger binding)
         {
             binding=default;
-            if(string.IsNullOrWhiteSpace(text)||text.Length>55) return false;
+            if ((mods & ~SupportedModifiers) != 0 || virtualKey == 0x7B) return false; // Windows / F12.
+            if (mods == 0 && !IsTypingKey(virtualKey) && !IsFunction(virtualKey) &&
+                virtualKey != 0x13 && virtualKey != 0x2D && virtualKey != 0x91) return false;
+            if (((mods & Alt) != 0 && virtualKey == 0x73) || // Alt+F4
+                (mods == Alt && virtualKey == 0x20) || // system menu
+                ((mods & (Control | Alt)) == (Control | Alt) && virtualKey == 0x2E) ||
+                (mods == Control && Rules.Keys.ContainsValue((int)virtualKey))) return false;
+
+            if(!TryKeyboardLabel(mods,virtualKey,out string label))return false;
+            binding=new Trigger(mods,virtualKey,PointerButton.None,label);
+            return true;
+        }
+
+        internal static bool TryFromMouse(uint mods,PointerButton mouse,out Trigger binding)
+        {
+            binding=default;
+            if ((mods & ~SupportedModifiers) != 0) return false;
+            string label;
+            switch(mouse)
+            {
+                case PointerButton.X1: label="Mouse4"; break;
+                case PointerButton.X2: label="Mouse5"; break;
+                case PointerButton.Middle: label="Middle"; break;
+                default: return false;
+            }
+            binding=new Trigger(mods,0,mouse,Prefix(mods)+label);
+            return true;
+        }
+
+        internal static bool TryKeyboardLabel(uint mods,uint key,out string display)
+        {
+            display=null;
+            if((mods&~SupportedModifiers)!=0)return false;
+            string label;
+            if(IsLetterOrNumber(key))label=((char)key).ToString();
+            else if(IsNumpadNumber(key))label="Num"+(key-0x60).ToString(CultureInfo.InvariantCulture);
+            else if(IsFunction(key))label="F"+(key-0x6F).ToString(CultureInfo.InvariantCulture);
+            else if(!NamedKeys.TryGetValue(key,out label))return false;
+            display=Prefix(mods)+label;
+            return true;
+        }
+
+        internal static bool TrySplit(string text,out uint mods,out string token)
+        {
+            mods=0;token=null;
+            if(string.IsNullOrWhiteSpace(text)||text.Length>55)return false;
             var parts=text.Split('+').Select(p=>p.Trim().ToUpperInvariant()).ToArray();
             if(parts.Length==0 || parts.Length>4 || parts.Any(p=>p.Length==0))return false;
-            uint mods=0;
             for(int i=0;i<parts.Length-1;i++)
             {
-                uint bit=parts[i]=="CTRL"?2u:parts[i]=="ALT"?1u:parts[i]=="SHIFT"?4u:0u;
+                uint bit=parts[i]=="CTRL"?Control:parts[i]=="ALT"?Alt:parts[i]=="SHIFT"?Shift:0u;
                 if(bit==0 || (mods&bit)!=0)return false;
                 mods|=bit;
             }
-            string label;
-            uint key=0;
-            PointerButton mouse=PointerButton.None;
-            string p=parts[parts.Length-1];
-            switch(p)
-            {
-                case "MOUSE3": case "MIDDLE": mouse=PointerButton.Middle; label="Middle"; break;
-                case "MOUSE4": case "X1": mouse=PointerButton.X1; label="Mouse4"; break;
-                case "MOUSE5": case "X2": mouse=PointerButton.X2; label="Mouse5"; break;
-                case "SPACE": case "ПРОБЕЛ": key=0x20; label="Space"; break;
-                case "HOME": key=0x24; label="Home"; break;
-                case "END": key=0x23; label="End"; break;
-                case "PAGEUP": key=0x21; label="PageUp"; break;
-                case "PAGEDOWN": key=0x22; label="PageDown"; break;
-                case "LEFT": key=0x25; label="Left"; break;
-                case "UP": key=0x26; label="Up"; break;
-                case "RIGHT": key=0x27; label="Right"; break;
-                case "DOWN": key=0x28; label="Down"; break;
-                default:
-                    if(p.Length==1 && ((p[0]>='A'&&p[0]<='Z')||(p[0]>='0'&&p[0]<='9')))
-                    {key=p[0];label=p;}
-                    else if(p.StartsWith("F",StringComparison.Ordinal) && int.TryParse(p.Substring(1),NumberStyles.None,CultureInfo.InvariantCulture,out int f)
-                        && f>=1 && f<=24 && f!=12)
-                    {key=(uint)(0x6F+f);label="F"+f.ToString(CultureInfo.InvariantCulture);}
-                    else return false;
-                    break;
-            }
-            if(mouse==PointerButton.Middle && mods==0)return false;
-            if(mouse==PointerButton.None)
-            {
-                if(mods==0 && (key<0x70 || key>0x87))return false;
-                if((mods&1)!=0 && key==0x73)return false; // Alt+F4 remains with Windows.
-                if(mods==1 && key==0x20)return false; // Alt+Space system menu.
-                if(mods==2 && Rules.Keys.ContainsValue((int)key))return false; // Don't consume an action this ring can send.
-            }
-            string prefix=((mods&2)!=0?"Ctrl+":"")+((mods&1)!=0?"Alt+":"")+((mods&4)!=0?"Shift+":"");
-            binding=new Trigger(mods,key,mouse,prefix+label);
+            token=parts[parts.Length-1];
             return true;
+        }
+
+        internal static bool TryKey(string token,out uint key)
+        {
+            if(token=="ПРОБЕЛ")key=0x20;
+            else if(token.Length==1 && IsLetterOrNumber(token[0]))key=token[0];
+            else if(token.Length==4 && token.StartsWith("NUM",StringComparison.Ordinal) && token[3]>='0' && token[3]<='9')
+                key=(uint)(0x60+token[3]-'0');
+            else if(token.StartsWith("F",StringComparison.Ordinal) &&
+                int.TryParse(token.Substring(1),NumberStyles.None,CultureInfo.InvariantCulture,out int f) && f>=1 && f<=24)
+                key=(uint)(0x6F+f);
+            else key=NamedKeys.FirstOrDefault(e=>string.Equals(e.Value,token,StringComparison.OrdinalIgnoreCase)).Key;
+            return key!=0;
+        }
+
+        internal static bool Parse(string text,out Trigger binding)
+        {
+            binding=default;
+            if(!TrySplit(text,out uint mods,out string token))return false;
+            switch(token)
+            {
+                case "MOUSE3": case "MIDDLE": return TryFromMouse(mods,PointerButton.Middle,out binding);
+                case "MOUSE4": case "X1": return TryFromMouse(mods,PointerButton.X1,out binding);
+                case "MOUSE5": case "X2": return TryFromMouse(mods,PointerButton.X2,out binding);
+            }
+            return TryKey(token,out uint key) && TryFromKeyboard(mods,key,out binding);
         }
     }
 

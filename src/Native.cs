@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -170,34 +171,101 @@ namespace CommandRing
         static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
         internal static uint TriggerModifiers() =>
             (Down(0x12)?1u:0u)|(Down(0x11)?2u:0u)|(Down(0x10)?4u:0u)|((Down(0x5B)||Down(0x5C))?8u:0u);
-        static bool UserModifiers() => TriggerModifiers()!=0;
+        static bool UserInputHeld(ActionShortcut chord) => TriggerModifiers()!=0 || Down((int)chord.Key) ||
+            Down(0x01) || Down(0x02) || Down(0x04) || Down(0x05) || Down(0x06) ||
+            Down(0x0D) || Down(0x20); // Mouse click and keyboard selection should finish before replay.
 
-        static Input Event(ushort key, bool up) =>
-            new Input { Kind = 1, Data = new InputUnion { Key = new KeyInput { Key = key, Flags = up ? 2u : 0u } } };
-
-        internal static async Task<bool> SendShortcut(Foreground target, int key)
+        static Input Event(ushort key,bool up)
         {
-            if (!Rules.Keys.ContainsValue(key) || !target.Valid)
-                return false;
-            // Do not steal focus after the ring closes. Wait briefly for the user's trigger modifiers.
-            for (int i = 0; i < 10; i++)
+            const uint extended=1,keyUp=2;
+            uint flags=((key>=0x21 && key<=0x28)?extended:0u)|(up?keyUp:0u);
+            return new Input {Kind=1,Data=new InputUnion {Key=new KeyInput {Key=key,Flags=flags}}};
+        }
+
+        static Input[] BuildShortcutInput(ActionShortcut chord)
+        {
+            var held=new List<ushort>(4);
+            // Left modifiers avoid generating AltGr or extended right-modifier variants.
+            if((chord.Mods&2)!=0)held.Add(0xA2);
+            if((chord.Mods&1)!=0)held.Add(0xA4);
+            if((chord.Mods&4)!=0)held.Add(0xA0);
+            held.Add((ushort)chord.Key);
+            var events=new Input[held.Count*2];
+            for(int i=0;i<held.Count;i++)
             {
-                if (GetForegroundWindow() != target.Handle) return false;
-                if (!UserModifiers() && !Down(key)) break;
+                events[i]=Event(held[i],false);
+                events[events.Length-1-i]=Event(held[i],true);
+            }
+            return events;
+        }
+
+        static Input[] ReleaseAfterPrefix(Input[] events,int accepted)
+        {
+            var held=new List<ushort>(4);
+            for(int i=0;i<Math.Min(accepted,events.Length);i++)
+            {
+                var key=events[i].Data.Key;
+                if((key.Flags&2)==0)held.Add(key.Key); else held.Remove(key.Key);
+            }
+            var releases=new Input[held.Count];
+            for(int i=0;i<held.Count;i++)releases[i]=Event(held[held.Count-1-i],true);
+            return releases;
+        }
+
+        internal static Task<bool> SendShortcut(Foreground target,ActionShortcut chord,Trigger trigger,Func<bool> stillAllowed=null) =>
+            SendShortcutCore(target,chord,trigger,stillAllowed,IntPtr.Zero);
+
+#if VALIDATE
+        internal static Task<bool> SendShortcutToFixture(Foreground target,ActionShortcut chord,Func<bool> ownsFocus) =>
+            ownsFocus!=null && target.Handle!=IntPtr.Zero && target.ProcessId==CurrentProcessId?
+            SendShortcutCore(target,chord,default,ownsFocus,target.Handle):Task.FromResult(false);
+#endif
+
+        static async Task<bool> SendShortcutCore(Foreground target,ActionShortcut chord,Trigger trigger,Func<bool> stillAllowed,IntPtr fixture)
+        {
+            bool TargetReady()=>(target.ProcessId!=CurrentProcessId || target.Handle==fixture) &&
+                target.Valid && GetForegroundWindow()==target.Handle &&
+                (stillAllowed==null || stillAllowed());
+            if(!chord.IsValid || chord.Conflicts(trigger) || !TargetReady())return false;
+            // Do not steal focus or release physical keys. Wait briefly for the selecting gesture to finish.
+            for(int i=0;i<10 && UserInputHeld(chord);i++)
+            {
+                if(!TargetReady())return false;
                 await Task.Delay(25);
             }
-            if (!target.Valid || GetForegroundWindow() != target.Handle || UserModifiers() || Down(key)) return false;
-            int size = Marshal.SizeOf(typeof(Input));
-            if (size != (IntPtr.Size == 8 ? 40 : 28)) return false;
-            var events = new[] { Event(0x11,false), Event((ushort)key,false), Event((ushort)key,true), Event(0x11,true) };
-            uint sent = SendInput((uint)events.Length, events, size);
-            // If Windows accepted only part of the batch, release just the synthetic keys.
-            if (sent > 0 && sent < events.Length)
+            if(!TargetReady() || UserInputHeld(chord))return false;
+            int size=Marshal.SizeOf(typeof(Input));
+            if(size!=(IntPtr.Size==8?40:28))return false;
+            var events=BuildShortcutInput(chord);
+            if(!TargetReady() || UserInputHeld(chord))return false;
+            uint sent=SendInput((uint)events.Length,events,size);
+            if(sent==(uint)events.Length)return true;
+            if(sent>0)
             {
-                var release = sent == 2 ? new[] { Event((ushort)key,true), Event(0x11,true) } : new[] { Event(0x11,true) };
-                SendInput((uint)release.Length, release, size);
+                // On an accepted prefix, send only corresponding releases in reverse press order.
+                // A short second attempt handles partial cleanup without replaying the action.
+                var release=ReleaseAfterPrefix(events,(int)sent);
+                for(int attempt=0;attempt<2 && release.Length>0;attempt++)
+                {
+                    uint done=SendInput((uint)release.Length,release,size);
+                    if(done>=(uint)release.Length)break;
+                    if(done==0)continue;
+                    var remaining=new Input[release.Length-(int)done];
+                    Array.Copy(release,(int)done,remaining,0,remaining.Length);
+                    release=remaining;
+                }
             }
-            return sent == events.Length;
+            return false;
         }
+
+#if VALIDATE
+        internal static string TestShortcutEvents(ActionShortcut chord,int previouslyAccepted=-1)
+        {
+            var events=BuildShortcutInput(chord);
+            if(previouslyAccepted>=0)events=ReleaseAfterPrefix(events,previouslyAccepted);
+            return string.Join(" ",Array.ConvertAll(events,item=>
+                item.Data.Key.Key.ToString("X2")+":"+item.Data.Key.Flags.ToString()));
+        }
+#endif
     }
 }

@@ -24,6 +24,7 @@ namespace CommandRing
     {
         [DataMember] public int Version = 1;
         [DataMember] public string Hotkey = "Ctrl+Alt+Space";
+        [DataMember(EmitDefaultValue=false)] public string Theme = SettingsTheme.Graphite;
         [DataMember] public Slot[] Slots;
 
         internal static RingConfig Defaults()
@@ -115,13 +116,17 @@ namespace CommandRing
             error = null;
             if (input == null || input.Version != 1 || input.Slots?.Length != 8)
             { error = "Некорректные настройки кольца."; return false; }
-            if (!Trigger.Parse(input.Hotkey,out _))
+            if (!SettingsTheme.IsKnown(input.Theme))
+            { error = "Неизвестная тема оформления."; return false; }
+            if (!Trigger.Parse(input.Hotkey,out var trigger))
             { error = "Неподдерживаемое сочетание. Примеры: Ctrl+Shift+K, Alt+F9, Mouse4, Shift+Middle. Некоторые стандартные сочетания защищены."; return false; }
             for (int i = 0; i < input.Slots.Length; i++)
             {
                 var s = input.Slots[i];
+                if(s?.Kind=="key" && ActionShortcut.Parse(s.Value,out var action) && action.Conflicts(trigger))
+                {error="Сектор "+(i+1)+": эта комбинация уже открывает кольцо.";return false;}
                 if (s != null && !string.IsNullOrWhiteSpace(s.Label) && s.Label.Length <= 18 &&
-                    !s.Label.Any(char.IsControl) && ((s.Kind == "key" && s.Value != null && Keys.ContainsKey(s.Value)) ||
+                    !s.Label.Any(char.IsControl) && ((s.Kind == "key" && ActionShortcut.Parse(s.Value,out _)) ||
                     (s.Kind == "app" && AppPath(s.Value, requireFiles, out _)) ||
                     (s.Kind == "url" && Url(s.Value, out _)) ||
                     (s.Kind == "off" && string.IsNullOrEmpty(s.Value))))
@@ -149,6 +154,8 @@ namespace CommandRing
                 {
                     if (stream.Length > 32 * 1024) throw new InvalidDataException();
                     var c = serializer.ReadObject(stream) as RingConfig;
+                    // Older or newer theme values must not erase the existing binding or eight slots.
+                    if (c != null) c.Theme = SettingsTheme.Normalize(c.Theme);
                     if (!Rules.Validate(c, false, out _)) throw new InvalidDataException();
                     return c;
                 }

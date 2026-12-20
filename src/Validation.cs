@@ -46,7 +46,7 @@ namespace CommandRing
                 !Rules.AppPath(@"C:\x.cmd",false,out _) && !Rules.AppPath(@"C:\x.exe:y.exe",false,out _),
                 "reject UNC, argument strings, shell/batch and streams");
             c.Slots[0].Value="Ctrl+W";
-            Check(!Rules.Validate(c,true,out _),"reject arbitrary key combinations");
+            Check(!Rules.Validate(c,true,out _),"protected close-window action rejected");
             c=RingConfig.Defaults();
             var isolated=Path.Combine(dir,"config");
             var store=new RingStore(isolated);
@@ -86,11 +86,21 @@ namespace CommandRing
                     "released combination can be registered again");
                 Native.UnregisterHotKey(second.Handle,2);
             }
-            Check(!await Native.SendShortcut(default,'C'),"no keyboard injection without a verified foreground target");
+            Check(ActionShortcut.Parse("Ctrl+C",out var copy) && !await Native.SendShortcut(default,copy,default),
+                "no keyboard injection without a verified foreground target");
+            Check(ActionShortcut.Parse("Shift+Ctrl+Alt+Right",out var chord) && chord.Display=="Ctrl+Alt+Shift+Right" &&
+                  Native.TestShortcutEvents(chord)=="A2:0 A4:0 A0:0 27:1 27:3 A0:2 A4:2 A2:2" &&
+                  Native.TestShortcutEvents(chord,4)=="27:3 A0:2 A4:2 A2:2" &&
+                  Native.TestShortcutEvents(chord,7)=="A2:2" && Native.TestShortcutEvents(chord,0)=="",
+                "balanced multi-modifier/extended key playback and release-only partial recovery");
+            Check(ActionShortcut.Parse("Ctrl+Alt+Space",out var clash) && Trigger.Parse("Ctrl+Alt+Space",out var invocation) &&
+                  clash.Conflicts(invocation) && !ActionShortcut.Parse("Alt+F4",out _) && !ActionShortcut.Parse("Ctrl+W",out _) &&
+                  !ActionShortcut.Parse("A",out _) && !ActionShortcut.Parse("Win+F8",out _) && !ActionShortcut.Parse("Ctrl+Mouse4",out _),
+                "custom action blocks exact invocation, OS/close shortcuts, bare typing and simulated mouse");
             Check(Trigger.Parse(" shift + Ctrl + K ",out var custom) && custom.Display=="Ctrl+Shift+K" && custom.Key=='K' &&
-                !Trigger.Parse("Ctrl+Ctrl+K",out _) && !Trigger.Parse("A",out _) && !Trigger.Parse("Alt+F4",out _) &&
+                !Trigger.Parse("Ctrl+Ctrl+K",out _) && (Trigger.Parse("A",out var singleLetter) && singleLetter.RequiresPlainKeyConfirmation) && !Trigger.Parse("Alt+F4",out _) &&
                 !Trigger.Parse("Ctrl+C",out _) && !Trigger.Parse("LButton",out _) && !Trigger.Parse("RButton",out _) &&
-                !Trigger.Parse("Middle",out _),"custom keyboard validation rejects unsafe, reserved and output-overlap chords");
+                (Trigger.Parse("Middle",out var plainMiddle) && plainMiddle.RequiresPlainMouseConfirmation),"custom keyboard validation rejects unsafe, reserved and output-overlap chords");
             Trigger secondSide=default;
             Check(Trigger.Parse("Mouse4",out var side) && side.Mouse==PointerButton.X1 &&
                 Trigger.Parse("Alt+Mouse5",out secondSide) && secondSide.Mouse==PointerButton.X2 &&
@@ -206,11 +216,28 @@ namespace CommandRing
                 uint pid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
                 if (Native.GetForegroundWindow() == hwnd && input.IsKeyboardFocused)
                 {
-                    bool sent = await Native.SendShortcut(new Native.Foreground(hwnd,pid),'A');
+                    Check(ActionShortcut.Parse("Ctrl+A",out var selectAll),"real fixture command prepares");
+                    var fixture=new Native.Foreground(hwnd,pid);
+                    bool FocusStillOwned()=>input.IsKeyboardFocused && Native.GetForegroundWindow()==hwnd;
+                    bool sent=await Native.SendShortcutToFixture(fixture,selectAll,FocusStillOwned);
                     await Task.Delay(90);
-                    Check(sent && input.SelectionLength == input.Text.Length,"real Ctrl+A affects only isolated, foreground test edit box");
+                    Check(sent && input.SelectionLength==input.Text.Length,"real Ctrl+A affects only isolated, foreground test edit box");
+                    Check(ActionShortcut.Parse("Ctrl+Shift+F8",out var modified),"real multiple modifier fixture command prepares");
+                    bool gotModified=false;
+                    input.PreviewKeyDown+=(_,eventArgs)=>
+                    {
+                        if(eventArgs.Key==System.Windows.Input.Key.F8)
+                        {
+                            gotModified=System.Windows.Input.Keyboard.Modifiers==
+                                (System.Windows.Input.ModifierKeys.Control|System.Windows.Input.ModifierKeys.Shift);
+                            eventArgs.Handled=true;
+                        }
+                    };
+                    sent=await Native.SendShortcutToFixture(fixture,modified,FocusStillOwned);
+                    await Task.Delay(90);
+                    Check(sent && gotModified && Native.TriggerModifiers()==0,"real isolated chord receives Ctrl+Shift and releases both modifiers");
                 }
-                else Add("SKIP real Ctrl+A: test window was not the verified foreground window");
+                else Add("SKIP real keyboard playback: test window was not the verified foreground window");
             }
             finally { window.Close(); }
         }
