@@ -13,13 +13,16 @@ namespace CommandRing
         internal const int Side = 340;
         readonly RingSurface surface;
         readonly PixelPoint pointer;
+        readonly long gestureToken;
+        readonly int visibleCount;
         bool finished;
         internal Action<RingWindow, int> Picked;
         internal IntPtr Handle => new WindowInteropHelper(this).Handle;
 
-        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null)
+        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0)
         {
             this.pointer = pointer;
+            this.gestureToken=gestureToken;visibleCount=slots.Length;
             Title = "Кольцо команд";
             Width = Height = Side;
             WindowStartupLocation = WindowStartupLocation.Manual;
@@ -29,9 +32,10 @@ namespace CommandRing
             Background = Brushes.Transparent;
             ShowInTaskbar = false;
             Topmost = true;
-            surface = new RingSurface(slots, keyCommands, theme) { Width = Side, Height = Side };
+            surface = new RingSurface(slots, keyCommands, theme) { Width = Side, Height = Side, ReleaseMode=gestureToken!=0 };
             System.Windows.Automation.AutomationProperties.SetName(surface,
-                "Кольцо команд. Стрелки и Tab выбирают сектор, Enter выполняет, Esc закрывает.");
+                gestureToken==0?"Кольцо команд. Стрелки и Tab выбирают сектор, Enter выполняет, Esc закрывает.":
+                "Жест кольца. Наведите на сектор и отпустите кнопку мыши. Esc отменяет.");
             var box = new Viewbox { Child = surface, Stretch = Stretch.Uniform };
             Content = box;
             surface.Pick = Choose;
@@ -44,7 +48,38 @@ namespace CommandRing
             PreviewKeyDown += (_, e) =>
             {
                 if (e.Key == Key.Escape) { e.Handled = true; Dismiss(); }
+                else if(gestureToken!=0)e.Handled=true;
             };
+            if(gestureToken!=0)
+            {
+                PreviewMouseDown+=(_,e)=>{e.Handled=true;Dismiss();};
+                PreviewMouseUp+=(_,e)=>e.Handled=true;
+            }
+        }
+
+        internal long GestureToken=>gestureToken;
+
+        internal void ReleaseGesture(PixelPoint release)
+        {
+            if(finished || gestureToken==0)return;
+            if(!IsActive || Native.GetForegroundWindow()!=Handle || !Native.GetWindowRect(Handle,out var bounds))
+            {Dismiss();return;}
+            int slot=GestureSector(pointer,release,bounds,visibleCount);
+            if(slot>=0 && surface.CanExecute(slot))Choose(slot); else Dismiss();
+        }
+
+        internal static int GestureSector(PixelPoint origin,PixelPoint release,PixelRect bounds,int count)
+        {
+            double side=Math.Min(bounds.Width,bounds.Height);
+            if(side<=0)return -1;
+            double pixelsPerRingUnit=side/Side;
+            double dx=release.X-(double)origin.X,dy=release.Y-(double)origin.Y;
+            // The ring is clamped near monitor boundaries. A still pointer must not choose a wedge.
+            double minimum=16*pixelsPerRingUnit;
+            if(dx*dx+dy*dy<minimum*minimum)return -1;
+            double left=bounds.Left+(bounds.Width-side)/2d,top=bounds.Top+(bounds.Height-side)/2d;
+            int slot=RingSurface.Hit(new Point((release.X-left)/pixelsPerRingUnit,(release.Y-top)/pixelsPerRingUnit),count);
+            return slot<0?-1:slot;
         }
 
         internal void Display()
@@ -203,6 +238,8 @@ namespace CommandRing
             return 12;
         }
 
+        internal bool ReleaseMode { get; set; }
+        internal bool CanExecute(int index)=>Enabled(index);
         bool Enabled(int index) => index >= 0 && index < count &&
             slots[index].Kind != "off" && (slots[index].Kind != "key" || keyCommands);
 
@@ -237,13 +274,13 @@ namespace CommandRing
                 string label=slots[focus].Label;
                 if(slots[focus].Kind=="off" && label=="Сектор "+(focus+1)) label="Пусто";
                 DrawText(dc,label,C,C-8,10.4,theme.Text,84,true,2);
-                string hint=settingsPreview ? "Сектор "+(focus+1) : Enabled(focus) ? "Esc · закрыть" : "Недоступно · Esc";
+                string hint=settingsPreview ? "Сектор "+(focus+1) : Enabled(focus) ? (ReleaseMode?"Отпустите":"Esc · закрыть") : "Недоступно · Esc";
                 DrawText(dc,hint,C,C+14,8.8,theme.RingDim,88,false);
                 return;
             }
             string title=settingsPreview ? "Секторы" : hover >= 0 && !Enabled(hover) ? "Недоступно" : "Команды";
             DrawText(dc,title,C,C-8,11.8,theme.Text,86,true);
-            DrawText(dc,settingsPreview ? "Выберите" : "Esc · закрыть",C,C+11,8.8,theme.RingDim,87,false);
+            DrawText(dc,settingsPreview ? "Выберите" : ReleaseMode?"Отпустите":"Esc · закрыть",C,C+11,8.8,theme.RingDim,87,false);
         }
 
         void DrawText(DrawingContext dc,string text,double x,double y,double size,Brush ink,double width,bool bold,int maxLines=1)
@@ -269,7 +306,7 @@ namespace CommandRing
                 Line(-7,0,7,0);
                 return;
             }
-            if(s.Kind=="app") { Rect(-8,-7,16,14); Line(-7,-3,7,-3); return; }
+            if(s.Kind=="app" || s.Kind==InstalledApps.Kind) { Rect(-8,-7,16,14); Line(-7,-3,7,-3); return; }
             switch(s.Value)
             {
                 case "Ctrl+C": Rect(-7,-8,11,12); Rect(-3,-4,11,12); break;

@@ -169,6 +169,7 @@ namespace CommandRing
         }
 
         static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
+        internal static bool EscapeDown()=>Down(0x1B);
         internal static uint TriggerModifiers() =>
             (Down(0x12)?1u:0u)|(Down(0x11)?2u:0u)|(Down(0x10)?4u:0u)|((Down(0x5B)||Down(0x5C))?8u:0u);
         static bool UserInputHeld(ActionShortcut chord) => TriggerModifiers()!=0 || Down((int)chord.Key) ||

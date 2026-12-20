@@ -24,6 +24,11 @@ namespace CommandRing
         {
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa-gesture")
+            {
+                GestureValidation.Run(args[1]);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--qa-settings")
             {
                 SettingsValidation.Run(args[1]);
@@ -67,7 +72,7 @@ namespace CommandRing
         SettingsWindow settings;
         int registeredId;
         MouseInput mouse;
-        Trigger trigger;
+        Trigger trigger,gestureTrigger;
         bool busy, disposed;
         bool TriggerActive => trigger.IsMouse ? mouse != null && mouse.Active : registeredId != 0;
 
@@ -82,24 +87,28 @@ namespace CommandRing
             config=store.Load(out bool recovered);
             sink=CreateSink();
             sink.AddHook(Messages);
-            mouse=new MouseInput(app.Dispatcher,Toggle);
+            mouse=new MouseInput(app.Dispatcher,Toggle,BeginHeldGesture,EndHeldGesture);
             if(Trigger.Parse(config.Hotkey,out trigger))
             {
                 config.Hotkey=trigger.Display;
-                if(trigger.IsMouse) { if(mouse.Ensure()) mouse.Configure(trigger); }
-                else if(Native.TryRegister(sink.Handle,1,trigger.Display)) registeredId=1;
+                if(!trigger.IsMouse && Native.TryRegister(sink.Handle,1,trigger.Display))registeredId=1;
             }
+            if(Trigger.Parse(config.GestureHotkey,out gestureTrigger) && gestureTrigger.IsMouse)
+                config.GestureHotkey=gestureTrigger.Display;
+            if((trigger.IsMouse || gestureTrigger.IsMouse) && mouse.Ensure())mouse.Configure(trigger,gestureTrigger);
             glyph=CreateGlyph();
             trayMenu=new Forms.ContextMenuStrip();
             trayMenu.Items.Add("Открыть кольцо",null,(_,__)=>Toggle(false));
             trayMenu.Items.Add("Настройки…",null,(_,__)=>ShowSettings());
             trayMenu.Items.Add(new Forms.ToolStripSeparator());
-            trayMenu.Items.Add("Выход",null,(_,__)=>app.Shutdown());
+            trayMenu.Items.Add("Выход",null,(_,__)=>mouse.BeforeExit(app.Shutdown));
             tray=new Forms.NotifyIcon {Visible=true,Icon=glyph,ContextMenuStrip=trayMenu};
             tray.DoubleClick+=(_,__)=>Toggle(false);
             Tooltip();
             if(!TriggerActive)
                 Tell("Не удалось подключить сочетание. Откройте настройки через значок возле часов.");
+            else if(gestureTrigger.IsMouse && !mouse.Active)
+                Tell("Не удалось подключить жест удержания. Обычный вызов доступен.");
             else if(recovered)
                 Tell("Не удалось прочитать настройки. Использую значения по умолчанию.");
         }
@@ -126,9 +135,32 @@ namespace CommandRing
         void Toggle(Native.Foreground target)
         {
             if(ring!=null) {ring.Dismiss();return;}
-            if(busy || disposed || settings!=null) return;
+            OpenRing(target,Native.Cursor(),0);
+        }
+
+        bool BeginHeldGesture(HoldActivation activation)
+        {
+            try {return OpenRing(activation.Target,activation.Origin,activation.Token);}
+            catch(InvalidOperationException)
+            {
+                if(ring?.GestureToken==activation.Token)ring.Dismiss();
+                return false;
+            }
+        }
+
+        void EndHeldGesture(long token,PixelPoint release,bool execute)
+        {
+            var popup=ring;
+            if(popup==null || popup.GestureToken!=token)return;
+            if(execute && !busy && !disposed && settings==null)popup.ReleaseGesture(release);
+            else popup.Dismiss();
+        }
+
+        bool OpenRing(Native.Foreground target,PixelPoint pointer,long heldToken)
+        {
+            if(ring!=null || busy || disposed || settings!=null) return false;
             var visible=config.ActiveSlots;
-            var popup=new RingWindow(visible,Native.Cursor(),target.Valid,SettingsTheme.Resolve(config.Theme));
+            var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken);
             popup.Picked=(window,index)=>
             {
                 if(index>=0 && index<visible.Length)Dispatch(window,visible[index],target);
@@ -138,10 +170,17 @@ namespace CommandRing
                 if(ring!=popup)return;
                 ring=null;
                 mouse.StopOutside();
+                if(heldToken!=0)mouse.CancelGesture(heldToken);
             };
             ring=popup; popup.Display();
+            if(heldToken!=0 && (!popup.IsActive || Native.GetForegroundWindow()!=popup.Handle))
+            {
+                popup.Dismiss();
+                return false;
+            }
             if(ring==popup && Native.GetWindowRect(popup.Handle,out PixelRect rect))
                 mouse.WatchOutside(rect,()=>{if(ring==popup) popup.Dismiss();});
+            return ring==popup;
         }
 
         async void Dispatch(RingWindow menu,Slot slot,Native.Foreground target)
@@ -166,6 +205,12 @@ namespace CommandRing
                         if (!Rules.AppPath(slot.Value,true,out string path)) {Tell("Программа недоступна. Укажите другой файл .exe в настройках.");break;}
                         using (Process.Start(new ProcessStartInfo(path){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(path)})) { }
                         break;
+                    case InstalledApps.Kind:
+                        await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
+                        if (disposed) return;
+                        var opened=await InstalledApps.LaunchAsync(slot.Value);
+                        if(!disposed && !opened)Tell("Не удалось открыть приложение из меню «Пуск». Проверьте, что оно установлено, или выберите его заново.");
+                        break;
                     case "url":
                         await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
                         if (disposed) return;
@@ -184,7 +229,7 @@ namespace CommandRing
             ring?.Dismiss();
             if(settings!=null){settings.Activate();return;}
             mouse.SetEnabled(false);
-            settings=new SettingsWindow(config,TriggerActive,Save);
+            settings=new SettingsWindow(config,TriggerActive,Save,!gestureTrigger.IsMouse || mouse.Active);
             settings.Closed+=(_,__)=>{settings=null;if(!disposed && !busy)mouse.SetEnabled(true);};
             settings.Show();
         }
@@ -193,12 +238,12 @@ namespace CommandRing
         {
             if(!Rules.Validate(next,true,out string error) || !Trigger.Parse(next.Hotkey,out var parsed)) return error;
             next.Hotkey=parsed.Display;
+            Trigger.Parse(next.GestureHotkey,out var parsedGesture);
+            next.GestureHotkey=parsedGesture.IsMouse?parsedGesture.Display:null;
             int candidate=0;
-            if(parsed.IsMouse)
-            {
-                if(!mouse.Ensure())return "Windows не подключила кнопку мыши. Прежняя привязка не изменилась.";
-            }
-            else if(registeredId==0 || next.Hotkey!=config.Hotkey)
+            if((parsed.IsMouse || parsedGesture.IsMouse) && !mouse.Ensure())
+                return "Windows не подключила кнопку мыши. Прежние привязки не изменились.";
+            if(!parsed.IsMouse && (registeredId==0 || next.Hotkey!=config.Hotkey))
             {
                 candidate=registeredId==1?2:1;
                 if(!Native.TryRegister(sink.Handle,candidate,next.Hotkey))
@@ -208,7 +253,7 @@ namespace CommandRing
             catch(Exception e) when(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException || e is System.Runtime.Serialization.SerializationException)
             {
                 if(candidate!=0) Native.UnregisterHotKey(sink.Handle,candidate);
-                mouse.Configure(trigger);
+                mouse.Configure(trigger,gestureTrigger);
                 return "Windows не сохранила настройки. Прежние команды не изменились.";
             }
             if(candidate!=0)
@@ -218,8 +263,8 @@ namespace CommandRing
             }
             if(parsed.IsMouse && registeredId!=0)
             {Native.UnregisterHotKey(sink.Handle,registeredId);registeredId=0;}
-            mouse.Configure(parsed);
-            trigger=parsed;
+            mouse.Configure(parsed,parsedGesture);
+            trigger=parsed;gestureTrigger=parsedGesture;
             config=next;Tooltip();return null;
         }
 

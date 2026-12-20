@@ -14,13 +14,15 @@ namespace CommandRing
 {
     internal sealed class SettingsWindow : Window
     {
-        static readonly string[] Kinds={ "app","url","key","off" };
-        static readonly string[] TypeLabels={ "Программа","HTTPS-ссылка","Сочетание","Пусто" };
+        static readonly string[] Kinds={ "app","url","key","off",InstalledApps.Kind };
+        static readonly string[] TypeLabels={ "Файл .exe","HTTPS-ссылка","Сочетание","Пусто","Приложение из «Пуска»" };
         const string CustomAction="Своя комбинация…";
         const string ReadyHint="Клавиша, сочетание, боковая кнопка или нажатие колёсика.";
         const string RecordHint="Esc отменит запись. Левая и правая кнопки не назначаются.";
         readonly TextBlock hotkeyText, hotkeyHint, editCue, error, footerHint, selectedTag, editorHint, valueLabel;
         readonly Button captureButton, actionCaptureButton, saveButton, browse;
+        readonly Button gestureCaptureButton,gestureOffButton;
+        readonly TextBlock gestureHint,gestureText;
         readonly Button[] themeButtons=new Button[5];
         static readonly string[] ThemeIds={SettingsTheme.Graphite,SettingsTheme.Lilac,SettingsTheme.Cyberpunk,SettingsTheme.Emerald,SettingsTheme.Amber};
         static readonly string[] ThemeNames={"Графит","Лаванда","Киберпанк","Изумруд","Янтарь"};
@@ -31,23 +33,26 @@ namespace CommandRing
         readonly ComboBox kind,key,sectorCount;
         readonly TextBlock ringGuide;
         readonly Grid valueEditors;
+        readonly DockPanel startAppDock;
+        readonly TextBlock startAppName;
+        readonly Button chooseStartApp;
         readonly StackPanel valueGroup;
         readonly RingSurface ring;
-        readonly string originalBinding;
+        readonly string originalBinding,originalGestureBinding;
         readonly Func<RingConfig,string> save;
         SectorDraft[] sectors;
         Slot[] previews;
-        string binding, themeId;
+        string binding,themeId,gestureBinding;
         int selected,activeCount;
-        bool capturing, actionRecording, customArming, assigning;
+        bool capturing,actionRecording,gestureRecording,customArming,assigning;
         Key awaitingRelease=Key.None;
 
-        internal SettingsWindow(RingConfig config,bool hotkeyActive,Func<RingConfig,string> save)
+        internal SettingsWindow(RingConfig config,bool hotkeyActive,Func<RingConfig,string> save,bool gestureAvailable=true)
         {
             this.save=save;
-            originalBinding=config.Hotkey;
+            originalBinding=config.Hotkey;originalGestureBinding=config.GestureHotkey;
             Title="Кольцо команд · Настройки";
-            Width=860; Height=650; MinWidth=640; MinHeight=520;
+            Width=860; Height=706; MinWidth=640; MinHeight=520;
             WindowStartupLocation=WindowStartupLocation.CenterScreen; FontFamily=new FontFamily("Segoe UI"); FontSize=13;
             UseLayoutRounding=true; SnapsToDevicePixels=true;
             SourceInitialized+=(_,__)=>UpdateNativeTheme();
@@ -89,6 +94,7 @@ namespace CommandRing
             Grid.SetRow(scroller,1); root.Children.Add(scroller);
 
             var hotCard=new Grid {Margin=new Thickness(15,13,15,12)};
+            for(int i=0;i<3;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             hotCard.ColumnDefinitions.Add(new ColumnDefinition());
             hotCard.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
             var hotCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
@@ -106,6 +112,32 @@ namespace CommandRing
             captureButton.Width=216; captureButton.Height=40; captureButton.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             captureButton.ToolTip="Нажмите, чтобы записать новую кнопку или комбинацию";
             Place(hotCard,captureButton,1);
+            var rule=new Border {Height=1,Margin=new Thickness(0,9,0,9)};
+            Ref(rule,Border.BackgroundProperty,"Line");Grid.SetColumnSpan(rule,2);Grid.SetRow(rule,1);hotCard.Children.Add(rule);
+            var gestureCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
+            gestureCopy.Children.Add(Label("Жест удержания",15,"Text",FontWeights.SemiBold));
+            gestureHint=Label("",12,"Muted");gestureHint.Margin=new Thickness(0,4,0,0);
+            AutomationProperties.SetLiveSetting(gestureHint,AutomationLiveSetting.Polite);
+            gestureCopy.Children.Add(gestureHint);Grid.SetRow(gestureCopy,2);hotCard.Children.Add(gestureCopy);
+
+            var gestureControls=new DockPanel {LastChildFill=true,Width=216,VerticalAlignment=VerticalAlignment.Center};
+            gestureOffButton=MakeButton("Отключить",()=>
+            {
+                if(capturing || customArming)FinishCapture(null);
+                gestureBinding=null;UpdateGestureCapture();
+            });
+            gestureOffButton.Padding=new Thickness(7,3,7,3);
+            gestureOffButton.Margin=new Thickness(5,0,0,0);
+            DockPanel.SetDock(gestureOffButton,Dock.Right);gestureControls.Children.Add(gestureOffButton);
+            gestureText=Label("",12,"Text",FontWeights.SemiBold);gestureText.TextWrapping=TextWrapping.NoWrap;
+            gestureCaptureButton=MakeButton(gestureText,ArmGestureCapture);
+            gestureCaptureButton.HorizontalContentAlignment=HorizontalAlignment.Left;
+            gestureCaptureButton.Padding=new Thickness(9,4,9,4);
+            gestureCaptureButton.Height=36;
+            gestureCaptureButton.ToolTip="Mouse4, Mouse5 или колёсико. Можно добавить Ctrl, Alt или Shift.";
+            gestureControls.Children.Add(gestureCaptureButton);
+            Grid.SetRow(gestureControls,2);Place(hotCard,gestureControls,1);
+
             body.Children.Add(Card(hotCard));
 
             var columns=new Grid {Margin=new Thickness(0,13,0,0)};
@@ -168,6 +200,20 @@ namespace CommandRing
             browse=MakeButton("Выбрать…",Browse); browse.Margin=new Thickness(6,0,0,0);
             DockPanel.SetDock(browse,Dock.Right); valueDock.Children.Add(browse); valueDock.Children.Add(value);
             valueEditors.Children.Add(valueDock);
+            startAppDock=new DockPanel {Visibility=Visibility.Collapsed};
+            chooseStartApp=MakeButton("Выбрать…",ChooseStartApp);
+            chooseStartApp.Margin=new Thickness(6,0,0,0);
+            DockPanel.SetDock(chooseStartApp,Dock.Right);
+            startAppDock.Children.Add(chooseStartApp);
+            startAppName=Label("",13,"Text");
+            startAppName.VerticalAlignment=VerticalAlignment.Center;
+            startAppName.TextWrapping=TextWrapping.NoWrap;startAppName.TextTrimming=TextTrimming.CharacterEllipsis;
+            var appField=new Border {Child=startAppName,CornerRadius=new CornerRadius(6),BorderThickness=new Thickness(1),
+                MinHeight=36,Padding=new Thickness(9,0,9,0)};
+            appField.SetResourceReference(Border.BackgroundProperty,"Field");
+            Ref(appField,Border.BorderBrushProperty,"Line");
+            startAppDock.Children.Add(appField);
+            valueEditors.Children.Add(startAppDock);
             key=new ComboBox {ItemsSource=Rules.Keys.Keys.Concat(new[]{CustomAction}).ToArray(),MinHeight=36}; RefStyle(key,typeof(ComboBox));
             AutomationProperties.SetName(key,"Клавиши команды выбранного сектора"); valueEditors.Children.Add(key);
             valueGroup=new StackPanel {Margin=new Thickness(0,11,0,0)};
@@ -205,6 +251,7 @@ namespace CommandRing
             Content=root;
             Set(config);
             if(!hotkeyActive) ShowError("Текущая привязка недоступна. Кольцо можно открыть из трея.");
+            else if(!gestureAvailable) ShowError("Windows не подключила кнопку жеста. Обычный вызов доступен.");
 
             sectorCount.SelectionChanged+=(_,__)=>
             {
@@ -224,8 +271,9 @@ namespace CommandRing
             PreviewKeyDown+=OnCaptureKey;
             PreviewKeyUp+=(_,e)=>{if(awaitingRelease!=Key.None && ActualKey(e)==awaitingRelease){awaitingRelease=Key.None;e.Handled=true;}};
             PreviewMouseDown+=OnCaptureMouse;
-            captureButton.LostKeyboardFocus+=(_,__)=>{if(capturing && !actionRecording) FinishCapture(null);awaitingRelease=Key.None;};
+            captureButton.LostKeyboardFocus+=(_,__)=>{if(capturing && !actionRecording && !gestureRecording) FinishCapture(null);awaitingRelease=Key.None;};
             actionCaptureButton.LostKeyboardFocus+=(_,__)=>{if(capturing && actionRecording) FinishCapture(null);awaitingRelease=Key.None;};
+            gestureCaptureButton.LostKeyboardFocus+=(_,__)=>{if(capturing && gestureRecording)FinishCapture(null);awaitingRelease=Key.None;};
             Deactivated+=(_,__)=>{if(capturing || customArming) FinishCapture(null);awaitingRelease=Key.None;};
         }
 
@@ -312,7 +360,7 @@ namespace CommandRing
         void Set(RingConfig config)
         {
             if(capturing || customArming) FinishCapture(null);
-            binding=config.Hotkey;
+            binding=config.Hotkey;gestureBinding=config.GestureHotkey;
             sectors=config.Slots.Select(s=>new SectorDraft(s)).ToArray();
             selected=0;
             activeCount=config.ActiveCount;
@@ -393,9 +441,15 @@ namespace CommandRing
                 value.Visibility=s.Kind=="app" || s.Kind=="url"?Visibility.Visible:Visibility.Collapsed;
                 key.Visibility=s.Kind=="key"?Visibility.Visible:Visibility.Collapsed;
                 browse.Visibility=s.Kind=="app"?Visibility.Visible:Visibility.Collapsed;
+                bool registeredApp=s.Kind==InstalledApps.Kind;
+                startAppDock.Visibility=registeredApp?Visibility.Visible:Visibility.Collapsed;
+                startAppName.Text=string.IsNullOrEmpty(s.StartName)?"Не выбрано":s.StartName;
+                startAppName.ToolTip=string.IsNullOrEmpty(s.StartName)?null:s.StartName;
+                AutomationProperties.SetName(chooseStartApp,"Выбрать приложение из меню «Пуск». Сейчас: "+startAppName.Text);
                 valueGroup.Visibility=s.Kind=="off"?Visibility.Collapsed:Visibility.Visible;
-                valueLabel.Text=s.Kind=="app"?"Локальная программа":s.Kind=="url"?"HTTPS-адрес":"Сочетание клавиш";
-                editorHint.Text=s.Kind=="app"?"Выбирайте файл .exe без дополнительных аргументов.":
+                valueLabel.Text=registeredApp?"Установленное приложение":s.Kind=="app"?"Локальная программа":s.Kind=="url"?"HTTPS-адрес":"Сочетание клавиш";
+                editorHint.Text=registeredApp?"Приложение откроется при выборе сектора. Путь к .exe не нужен.":
+                    s.Kind=="app"?"Выбирайте файл .exe без дополнительных аргументов.":
                     s.Kind=="url"?"Ссылка откроется в системном браузере только по вашему нажатию.":
                     s.Kind=="key"?"Команда отправится в окно, из которого открыли кольцо.":
                     "Этот сектор останется видимым в кольце, но не будет выполнять команду.";
@@ -412,20 +466,54 @@ namespace CommandRing
             if(picker.ShowDialog(this)==true)value.Text=picker.FileName;
         }
 
+        void ChooseStartApp()
+        {
+            if(sectors[selected].Kind!=InstalledApps.Kind)return;
+            var picker=new InstalledAppsWindow(themeId,sectors[selected].StartId) {Owner=this};
+            if(picker.ShowDialog()==true) ApplyStartApp(picker.Selected);
+            chooseStartApp.Focus();
+        }
+
+        bool ApplyStartApp(InstalledApp app)
+        {
+            var s=sectors[selected];
+            if(s.Kind!=InstalledApps.Kind || app==null || !InstalledApps.IsId(app.Id) || !InstalledApps.IsName(app.Name))return false;
+            ReadEditor();
+            if(string.IsNullOrWhiteSpace(s.Label) || s.Label=="Сектор "+(selected+1) ||
+                (!string.IsNullOrEmpty(s.StartName) && s.Label==SectorTitle(s.StartName)))
+                s.Label=SectorTitle(app.Name);
+            s.StartId=app.Id;s.StartName=app.Name;
+            LoadEditor();
+            RefreshPreview();
+            ShowError("");
+            return true;
+        }
+
+        static string SectorTitle(string text)
+        {
+            int length=Math.Min(18,text.Length);
+            if(length<text.Length && char.IsHighSurrogate(text[length-1]))length--;
+            return text.Substring(0,length).TrimEnd();
+        }
+
         sealed class SectorDraft
         {
-            internal string Label,Kind,App="",Url="",Key="Ctrl+C";
+            internal string Label,Kind,App="",Url="",Key="Ctrl+C",StartId="",StartName="";
             internal SectorDraft(Slot s)
             {
                 Label=s.Label; Kind=s.Kind;
                 if(Kind=="app")App=s.Value;
                 if(Kind=="url")Url=s.Value;
                 if(Kind=="key")Key=s.Value;
+                if(Kind==InstalledApps.Kind){StartId=s.Value;StartName=s.TargetName;}
             }
-            internal Slot AsSlot()=>new Slot(Label.Trim(),Kind,Kind=="app"?App.Trim():Kind=="url"?Url.Trim():Kind=="key"?Key:"");
+            internal Slot AsSlot()=>new Slot(Label.Trim(),Kind,Kind=="app"?App.Trim():Kind=="url"?Url.Trim():
+                Kind=="key"?Key:Kind==InstalledApps.Kind?StartId:"")
+                {TargetName=Kind==InstalledApps.Kind?StartName:null};
         }
 
-        bool CaptureHasFocus => (actionRecording?actionCaptureButton:captureButton).IsKeyboardFocusWithin
+        Button RecordingButton=>actionRecording?actionCaptureButton:gestureRecording?gestureCaptureButton:captureButton;
+        bool CaptureHasFocus => RecordingButton.IsKeyboardFocusWithin
 #if VALIDATE
             || testRoutedInput
 #endif
@@ -441,9 +529,40 @@ namespace CommandRing
             BeginCapture();
         }
 
-        void BeginCapture(bool action=false)
+        void ArmGestureCapture()
         {
-            actionRecording=action;
+            if(capturing || (!gestureCaptureButton.IsKeyboardFocusWithin && !gestureCaptureButton.Focus()
+#if VALIDATE
+                && !testRoutedInput
+#endif
+                ))return;
+            BeginCapture(gesture:true);
+        }
+
+        void UpdateGestureCapture()
+        {
+            bool bound=!string.IsNullOrEmpty(gestureBinding);
+            gestureText.Text=gestureRecording?"Нажмите кнопку…":bound?gestureBinding:"Назначить";
+            gestureHint.Text=gestureRecording?"Нажмите Mouse4, Mouse5 или колёсико. Esc отменит запись.":
+                bound?"Удержите, наведите на сектор и отпустите. Обычный клик этой кнопки заменяется.":
+                "Выключен. Можно назначить боковую кнопку, не меняя обычный вызов.";
+            Ref(gestureText,TextBlock.ForegroundProperty,gestureRecording?"Accent":"Text");
+            Ref(gestureHint,TextBlock.ForegroundProperty,gestureRecording?"Accent":"Muted");
+            Ref(gestureCaptureButton,BackgroundProperty,gestureRecording?"Active":"Button");
+            Ref(gestureCaptureButton,BorderBrushProperty,gestureRecording?"Accent":"Line");
+            gestureOffButton.Visibility=bound && !gestureRecording?Visibility.Visible:Visibility.Collapsed;
+            AutomationProperties.SetName(gestureCaptureButton,gestureRecording?"Запись кнопки жеста. Esc отменяет.":
+                bound?"Изменить кнопку жеста: "+gestureBinding:"Назначить кнопку жеста удержания");
+        }
+
+        static bool SameMouse(string text,Trigger value)=>
+            value.IsMouse && Trigger.Parse(text,out var other) && other.IsMouse &&
+            value.Mouse==other.Mouse && value.Mods==other.Mods;
+
+
+        void BeginCapture(bool action=false,bool gesture=false)
+        {
+            actionRecording=action;gestureRecording=gesture;
             customArming=false;
             capturing=true;
             awaitingRelease=Key.None;
@@ -453,9 +572,9 @@ namespace CommandRing
 
         void FinishCapture(string next)
         {
-            bool action=actionRecording || customArming;
+            bool action=actionRecording || customArming, wasGesture=gestureRecording;
             capturing=false;
-            actionRecording=false;
+            actionRecording=false;gestureRecording=false;
             customArming=false;
             if(action)
             {
@@ -463,13 +582,13 @@ namespace CommandRing
                 LoadEditor();
                 RefreshPreview();
             }
-            else if(next!=null)binding=next;
+            else if(next!=null){if(wasGesture)gestureBinding=next;else binding=next;}
             UpdateCapture();
         }
 
         void UpdateCapture()
         {
-            bool global=capturing && !actionRecording;
+            bool global=capturing && !actionRecording && !gestureRecording;
             hotkeyText.Text=global?"Нажмите комбинацию…":binding;
             Ref(hotkeyText,TextBlock.ForegroundProperty,global?"Accent":"Text");
             hotkeyHint.Text=global?RecordHint:ReadyHint;
@@ -481,7 +600,7 @@ namespace CommandRing
             saveButton.IsEnabled=!capturing && !customArming;
             AutomationProperties.SetName(captureButton,global?"Запись кнопки или комбинации, Esc отменяет":
                 "Изменить кнопку вызова: "+binding);
-            UpdateActionCapture();
+            UpdateActionCapture();UpdateGestureCapture();
         }
 
         void UpdateActionCapture()
@@ -572,6 +691,7 @@ namespace CommandRing
 
         bool TryKeyboard(uint mods,uint vk)
         {
+            if(gestureRecording){gestureHint.Text="Для жеста нажмите кнопку мыши. Esc отменит запись.";return false;}
             if(actionRecording)
             {
                 if(!ActionShortcut.TryFromKeyboard(mods,vk,out var action))
@@ -603,12 +723,23 @@ namespace CommandRing
 
         bool TryMouse(uint mods,PointerButton mouse)
         {
+            if(gestureRecording)
+            {
+                if(!Trigger.TryFromMouse(mods,mouse,out var gesture))
+                {gestureHint.Text="Выберите боковую кнопку или колёсико.";return false;}
+                if(SameMouse(binding,gesture))
+                {gestureHint.Text="Это уже обычный вызов. Для жеста выберите другое сочетание.";return false;}
+                FinishCapture(gesture.Display);
+                return true;
+            }
             if(!Trigger.TryFromMouse(mods,mouse,out var parsed))
             {
                 hotkeyHint.Text=mouse==PointerButton.Middle?"Эта кнопка недоступна с таким сочетанием.":
                     "Левая и правая кнопки не назначаются.";
                 return false;
             }
+            if(SameMouse(gestureBinding,parsed))
+            {hotkeyHint.Text="Это сочетание уже назначено жесту удержания.";return false;}
             CompleteBinding(parsed);
             return true;
         }
@@ -632,7 +763,7 @@ namespace CommandRing
         {
             // Keep the OS registration intact: WM_HOTKEY can take precedence over WPF KeyDown.
             if(!capturing || !IsActive || !CaptureHasFocus || !Trigger.Parse(existing,out var parsed) || parsed.IsMouse)return;
-            if(actionRecording)TryKeyboard(parsed.Mods,parsed.Key); else CompleteBinding(parsed);
+            if(actionRecording || gestureRecording)TryKeyboard(parsed.Mods,parsed.Key); else CompleteBinding(parsed);
         }
 
         void TrySave()
@@ -644,8 +775,13 @@ namespace CommandRing
             if(parsed.RequiresPlainMouseConfirmation && binding!=originalBinding &&
                 MessageBox.Show(this,"Нажатие колёсика будет открывать кольцо вместо обычного среднего клика. Прокрутка колёсиком не изменится. Назначить всё равно?",
                     "Средняя кнопка мыши",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
+            if(gestureBinding!=originalGestureBinding && Trigger.Parse(gestureBinding,out var hold) &&
+                hold.RequiresPlainMouseConfirmation &&
+                MessageBox.Show(this,"Жест заменит обычное нажатие колёсика, даже короткое. Прокрутка не изменится. Назначить всё равно?",
+                    "Жест на колёсике",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
             ReadEditor();
-            var candidate=new RingConfig {Hotkey=binding,Theme=themeId,ActiveCount=activeCount,Slots=sectors.Select(x=>x.AsSlot()).ToArray()};
+            var candidate=new RingConfig {Hotkey=binding,GestureHotkey=gestureBinding,Theme=themeId,
+                ActiveCount=activeCount,Slots=sectors.Select(x=>x.AsSlot()).ToArray()};
             var message=save(candidate);
             if(message==null) Close(); else ShowError(message);
         }
@@ -662,16 +798,25 @@ namespace CommandRing
         {
             var args=new KeyEventArgs(Keyboard.PrimaryDevice,source,Environment.TickCount,key)
                 {RoutedEvent=down?Keyboard.PreviewKeyDownEvent:Keyboard.PreviewKeyUpEvent};
-            (actionRecording?actionCaptureButton:captureButton).RaiseEvent(args);
+            RecordingButton.RaiseEvent(args);
             return args.Handled;
         }
         internal bool TestRouteMouse(MouseButton button)
         {
             var args=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,button)
                 {RoutedEvent=Mouse.PreviewMouseDownEvent};
-            (actionRecording?actionCaptureButton:captureButton).RaiseEvent(args);
+            RecordingButton.RaiseEvent(args);
             return args.Handled;
         }
+        internal void TestClickGesture()
+        {
+            testRoutedInput=true;
+            gestureCaptureButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,gestureCaptureButton));
+        }
+        internal string TestGesture=>gestureBinding;
+        internal string TestGestureCue=>gestureHint.Text;
+        internal bool TestGestureListening=>capturing && gestureRecording;
+        internal void TestClearGesture()=>gestureOffButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,gestureOffButton));
         internal void TestArmAction(){testRoutedInput=true;BeginCapture(true);}
         internal void TestChooseCustom(){testRoutedInput=true;key.SelectedItem=CustomAction;}
         internal bool TestActionKey(uint mods,uint vk)=>actionRecording && TryKeyboard(mods,vk);
@@ -691,6 +836,8 @@ namespace CommandRing
         internal void TestSetCount(int count)=>sectorCount.SelectedItem=count;
         internal void TestSave()=>TrySave();
         internal void TestKind(int index)=>kind.SelectedIndex=index;
+        internal bool TestApplyStartApp(InstalledApp app)=>ApplyStartApp(app);
+        internal string TestStartAppName=>startAppName.Text;
         internal void TestClickSector(int index)
         {
             var point=RingSurface.Polar(RingSurface.SectorAngle(index,activeCount),110);

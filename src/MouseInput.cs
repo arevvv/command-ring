@@ -23,12 +23,19 @@ namespace CommandRing
         [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr handle,int code,IntPtr wp,IntPtr data);
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode)] static extern IntPtr GetModuleHandle(string name);
 
+        static readonly Func<uint> ModifierReader=Native.TriggerModifiers;
         readonly Dispatcher dispatcher;
         readonly Action<Native.Foreground> toggle;
         readonly Proc callback;
         readonly MousePair pair=new MousePair();
+        readonly MouseHoldGesture hold=new MouseHoldGesture();
+        readonly Func<HoldActivation,bool> startHold;
+        readonly Action<long,PixelPoint,bool> endHold;
+        DispatcherTimer holdTimer;
+        long holdTimerToken;
+        Action exitAfterRelease;
         IntPtr handle;
-        Trigger binding;
+        Trigger binding,gestureBinding;
         Action outside;
         PixelRect ringRect;
         Native.Foreground captured;
@@ -36,8 +43,12 @@ namespace CommandRing
         long generation;
         internal bool Active => handle!=IntPtr.Zero;
 
-        internal MouseInput(Dispatcher dispatcher,Action<Native.Foreground> toggle)
-        {this.dispatcher=dispatcher;this.toggle=toggle;callback=Hook;}
+        internal MouseInput(Dispatcher dispatcher,Action<Native.Foreground> toggle,
+            Func<HoldActivation,bool> startHold=null,Action<long,PixelPoint,bool> endHold=null)
+        {
+            this.dispatcher=dispatcher;this.toggle=toggle;this.startHold=startHold;this.endHold=endHold;
+            callback=Hook;
+        }
 
         internal bool Ensure()
         {
@@ -46,11 +57,98 @@ namespace CommandRing
             return Active;
         }
 
-        internal void Configure(Trigger value)
-        {generation++; pair.Abandon(); binding=value.IsMouse?value:default; Trim();}
+        internal void Configure(Trigger value,Trigger holdBinding=default)
+        {
+            generation++;pair.Abandon();AbandonCurrentHold();
+            binding=value.IsMouse?value:default;
+            gestureBinding=holdBinding.IsMouse?holdBinding:default;
+            Trim();
+        }
 
         internal void SetEnabled(bool allowed)
-        {generation++;pair.Abandon();enabled=allowed;Trim();}
+        {
+            generation++;pair.Abandon();enabled=allowed;
+            if(!allowed)AbandonCurrentHold();
+            Trim();
+        }
+
+        internal void CancelGesture(long token)
+        {
+            hold.Cancel(token);
+            StopHoldTimer(token);
+        }
+
+        void AbandonCurrentHold()
+        {
+            if(!hold.Pending)return;
+            long token=hold.Token;
+            hold.Cancel(token);
+            StopHoldTimer(token);
+            endHold?.Invoke(token,default,false);
+        }
+
+        internal void BeforeExit(Action exit)
+        {
+            if(!pair.Pending && !hold.Pending){exit();return;}
+            // Wait for the owned physical release before unhooking; don't leak an orphaned button-up.
+            exitAfterRelease=exit;
+            SetEnabled(false);
+        }
+
+        void MaybeExit()
+        {
+            if(pair.Pending || hold.Pending || exitAfterRelease==null)return;
+            var exit=exitAfterRelease;exitAfterRelease=null;
+            exit();
+        }
+
+        void QueueHoldArm(HoldActivation activation)
+        {
+            dispatcher.BeginInvoke(new Action(()=>
+            {
+                if(disposed || !enabled || !hold.CanShow(activation.Token))return;
+                StopHoldTimer(holdTimerToken);
+                uint began=unchecked((uint)Environment.TickCount);
+                var timer=new DispatcherTimer(DispatcherPriority.Input,dispatcher){Interval=TimeSpan.FromMilliseconds(20)};
+                holdTimer=timer;holdTimerToken=activation.Token;
+                timer.Tick+=(_,__)=>
+                {
+                    if(holdTimer!=timer || disposed || !enabled || !hold.CanShow(activation.Token) ||
+                       EscapeDuringHold() || ForegroundAt()!=activation.Foreground)
+                    {
+                        hold.Cancel(activation.Token);
+                        StopHoldTimer(activation.Token);
+                        return;
+                    }
+                    if(MouseHoldGesture.Age(began,unchecked((uint)Environment.TickCount))<MouseHoldGesture.HoldMilliseconds)return;
+                    StopHoldTimer(activation.Token);
+                    if(startHold==null || !startHold(activation) || !hold.MarkShown(activation.Token))
+                    {
+                        hold.Cancel(activation.Token);
+                        endHold?.Invoke(activation.Token,default,false);
+                    }
+                };
+                timer.Start();
+            }),DispatcherPriority.Input);
+        }
+
+        void StopHoldTimer(long token)
+        {
+            if(holdTimer==null || holdTimerToken!=token)return;
+            holdTimer.Stop();holdTimer=null;holdTimerToken=0;
+        }
+
+        void QueueHoldEnd(long token,PixelPoint pointer,bool execute)
+        {
+            long epoch=generation;
+            dispatcher.BeginInvoke(new Action(()=>
+            {
+                StopHoldTimer(token);
+                if(!disposed)endHold?.Invoke(token,pointer,execute && enabled && generation==epoch);
+                Trim();MaybeExit();
+            }),DispatcherPriority.Input);
+        }
+
 
         internal bool WatchOutside(PixelRect rect,Action dismiss)
         {
@@ -63,7 +161,7 @@ namespace CommandRing
 
         void Trim()
         {
-            if(handle!=IntPtr.Zero && outside==null && !binding.IsMouse && !pair.Pending)
+            if(handle!=IntPtr.Zero && outside==null && !binding.IsMouse && !gestureBinding.IsMouse && !pair.Pending && !hold.Pending)
             {
                 UnhookWindowsHookEx(handle); handle=IntPtr.Zero;
             }
@@ -118,34 +216,104 @@ namespace CommandRing
                     if(x!=1 && x!=2)return CallNextHookEx(handle,code,wp,ptr);
                     button=x==2?PointerButton.X2:PointerButton.X1;
                 }
-                if(down && !pair.Owns(button) && ObserveOutsidePress(data.Point))
-                    // The click goes to its actual destination, even if it is the trigger button.
-                    return CallNextHookEx(handle,code,wp,ptr);
-                bool wasPending=pair.Pending;
-                if(!wasPending && (!binding.IsMouse || binding.Mouse!=button || !enabled || !down))
-                    return CallNextHookEx(handle,code,wp,ptr);
-                var result=pair.Feed(binding,button,down,Native.TriggerModifiers(),false,enabled);
-                if(result==MouseDecision.Pass)return CallNextHookEx(handle,code,wp,ptr);
-                if(!wasPending && pair.Pending) captured=Native.CaptureForeground();
-                if(!pair.Pending)
-                {
-                    var chosen=captured; captured=default;
-                    long epoch=generation;
-                    dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        if(result==MouseDecision.Trigger && !disposed && enabled && generation==epoch)
-                            toggle(chosen);
-                        Trim();
-                    }),DispatcherPriority.Input);
-                }
-                return new IntPtr(1);
+                return HandleButton(button,down,data,ModifierReader)?new IntPtr(1):CallNextHookEx(handle,code,wp,ptr);
             }
             catch(Exception) { return CallNextHookEx(handle,code,wp,ptr); }
         }
 
+        bool HandleButton(PointerButton button,bool down,MouseData data,Func<uint> readModifiers)
+        {
+            if(hold.Owns(button))
+            {
+                long token=hold.Token;
+                var held=hold.Feed(gestureBinding,button,down,0,false,enabled,data.Time);
+                if(held==HoldDecision.Complete || held==HoldDecision.Cancel)
+                    QueueHoldEnd(token,data.Point,held==HoldDecision.Complete);
+                return true;
+            }
+            if(hold.Pending)
+            {
+                if(down && hold.CanContinue(hold.Token))
+                {
+                    long token=hold.Token;
+                    hold.Cancel(token);
+                    QueueHoldEnd(token,data.Point,false);
+                }
+                // Unrelated buttons remain native, including outside clicks.
+                if(down)ObserveOutsidePress(data.Point);
+                return false;
+            }
+            if(down && !pair.Owns(button) && ObserveOutsidePress(data.Point))
+                // The click goes to its actual destination, even if it is the trigger button.
+                return false;
+            if(!pair.Pending && enabled && down && gestureBinding.Mouse==button && startHold!=null)
+            {
+                uint mods=readModifiers();
+                if(hold.Feed(gestureBinding,button,true,mods,false,enabled,data.Time)==HoldDecision.Arm)
+                {
+                    var fg=ForegroundAt();
+                    var target=CaptureForHold();
+                    if(target.Valid && target.Handle!=fg)target=default;
+                    QueueHoldArm(new HoldActivation(hold.Token,data.Point,fg,target));
+                    return true;
+                }
+            }
+
+            bool wasPending=pair.Pending;
+            if(!wasPending && (!binding.IsMouse || binding.Mouse!=button || !enabled || !down))
+                return false;
+            var result=pair.Feed(binding,button,down,readModifiers(),false,enabled);
+            if(result==MouseDecision.Pass)return false;
+            if(!wasPending && pair.Pending) captured=Native.CaptureForeground();
+            if(!pair.Pending)
+            {
+                var chosen=captured; captured=default;
+                long epoch=generation;
+                dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if(result==MouseDecision.Trigger && !disposed && enabled && generation==epoch)
+                        toggle(chosen);
+                    Trim();MaybeExit();
+                }),DispatcherPriority.Input);
+            }
+            return true;
+        }
+
+        bool EscapeDuringHold()
+        {
+#if VALIDATE
+            if(TestUseDesktop)return TestEscape;
+#endif
+            return Native.EscapeDown();
+        }
+
+        IntPtr ForegroundAt()
+        {
+#if VALIDATE
+            if(TestUseDesktop)return TestForeground;
+#endif
+            return Native.GetForegroundWindow();
+        }
+
+        Native.Foreground CaptureForHold()
+        {
+#if VALIDATE
+            if(TestUseDesktop)return default;
+#endif
+            return Native.CaptureForeground();
+        }
+
+#if VALIDATE
+        internal bool TestUseDesktop,TestEscape;
+        internal IntPtr TestForeground;
+        internal bool TestRouteButton(PointerButton button,bool down,uint mods,bool injected,uint time,PixelPoint pointer) =>
+            !injected && HandleButton(button,down,new MouseData {Time=time,Point=pointer},()=>mods);
+#endif
+
         public void Dispose()
         {
             disposed=true;
+            StopHoldTimer(holdTimerToken);
             outside=null;
             if(handle!=IntPtr.Zero){UnhookWindowsHookEx(handle);handle=IntPtr.Zero;}
         }

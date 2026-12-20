@@ -13,6 +13,7 @@ namespace CommandRing
         [DataMember] public string Label;
         [DataMember] public string Kind;
         [DataMember] public string Value;
+        [DataMember(EmitDefaultValue=false)] public string TargetName;
 
         internal Slot() { }
         internal Slot(string label, string kind, string value)
@@ -27,6 +28,7 @@ namespace CommandRing
         [DataMember(Name="ActiveCount",EmitDefaultValue=false)] int? activeCount;
         [DataMember] public int Version = 1;
         [DataMember] public string Hotkey = "Ctrl+Alt+Space";
+        [DataMember(EmitDefaultValue=false)] public string GestureHotkey;
         [DataMember(EmitDefaultValue=false)] public string Theme = SettingsTheme.Graphite;
         [DataMember] public Slot[] Slots;
 
@@ -149,9 +151,22 @@ namespace CommandRing
             { error = "Неизвестная тема оформления."; return false; }
             if (!Trigger.Parse(input.Hotkey,out var trigger))
             { error = "Неподдерживаемое сочетание. Примеры: Ctrl+Shift+K, Alt+F9, Mouse4, Shift+Middle. Некоторые стандартные сочетания защищены."; return false; }
+            if(!string.IsNullOrEmpty(input.GestureHotkey))
+            {
+                if(!Trigger.Parse(input.GestureHotkey,out var hold) || !hold.IsMouse)
+                {error="Для жеста выберите боковую кнопку мыши или нажатие колёсика.";return false;}
+                if(trigger.IsMouse && trigger.Mouse==hold.Mouse && trigger.Mods==hold.Mods)
+                {error="Обычный вызов и жест удержания должны использовать разные кнопки или сочетания.";return false;}
+            }
             for (int i = 0; i < input.Slots.Length; i++)
             {
                 var s = input.Slots[i];
+                bool registeredApp = s?.Kind == InstalledApps.Kind && InstalledApps.IsId(s.Value) && InstalledApps.IsName(s.TargetName);
+                if(s?.Kind==InstalledApps.Kind && !registeredApp)
+                {
+                    error="Сектор "+(i+1)+": выберите приложение из меню «Пуск».";
+                    return false;
+                }
                 ActionShortcut action = default;
                 bool keyValid = s?.Kind == "key" && ActionShortcut.Parse(s.Value, out action);
                 if (keyValid && action.Conflicts(trigger))
@@ -162,7 +177,7 @@ namespace CommandRing
                 }
                 // Validate every stored command; a dormant app need not exist until its sector is activated.
                 if (s != null && !string.IsNullOrWhiteSpace(s.Label) && s.Label.Length <= 18 &&
-                    !s.Label.Any(char.IsControl) && (keyValid ||
+                    !s.Label.Any(char.IsControl) && (keyValid || registeredApp ||
                     (s.Kind == "app" && AppPath(s.Value, requireFiles && i < input.ActiveCount, out _)) ||
                     (s.Kind == "url" && Url(s.Value, out _)) ||
                     (s.Kind == "off" && string.IsNullOrEmpty(s.Value))))
