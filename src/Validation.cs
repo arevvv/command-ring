@@ -37,7 +37,7 @@ namespace CommandRing
         static async Task Test(string dir)
         {
             var c=RingConfig.Defaults();
-            Check(Rules.Validate(c,true,out _),"all eight defaults available, no arguments");
+            Check(Rules.Validate(c,true,out _),"default eight shown; saved twelve slots, no arguments");
             Check(!Rules.Url("http://example.test/",out _) && !Rules.Url("https://a@example.test/",out _) &&
                 !Rules.Url("https://@example.test/",out _) && !Rules.Url("file:///C:/test",out _) &&
                 Rules.Url("https://example.test/one?q=ok",out _),"HTTPS only, no userinfo, no file links");
@@ -57,7 +57,7 @@ namespace CommandRing
             var saved=store.Load(out bool bad);
             Check(!bad && saved.Slots[0].Label=="Проверка 2" && saved.Hotkey==c.Hotkey,"settings survive atomic replace");
             File.WriteAllText(Path.Combine(isolated,"settings.json"),"invalid synthetic config");
-            Check(store.Load(out bad).Slots.Length==8 && bad,"corrupt file falls back without rewriting");
+            Check(store.Load(out bad).Slots.Length==12 && bad,"corrupt file falls back without rewriting");
 
             var offscreen=new PixelRect(-1600,80,0,980);
             Check(Native.PositionFor(new PixelPoint(-1599,81),offscreen,340,120).Left==-1600 &&
@@ -71,8 +71,17 @@ namespace CommandRing
             }
             Check(Native.PositionFor(new PixelPoint(18,20),new PixelRect(0,0,95,80),340,192).Width==80,
                 "small work areas scale down rather than spill offscreen");
-            for(int i=0;i<8;i++)
-                Check(RingSurface.Hit(RingSurface.Polar(i*45,110))==i,"pointer sector "+(i+1));
+            for(int count=3;count<=12;count++)
+            {
+                for(int i=0;i<count;i++)
+                {
+                    double angle=RingSurface.SectorAngle(i,count);
+                    Check(RingSurface.Hit(RingSurface.Polar(angle,110),count)==i,
+                        "pointer inside sector "+(i+1)+" of "+count);
+                    Check(RingSurface.Hit(RingSurface.Polar(angle+180d/count,110),count)==-1,
+                        "pointer in gap after sector "+(i+1)+" of "+count);
+                }
+            }
             Check(RingSurface.Hit(new Point(170,170))==-2 && RingSurface.Hit(new Point(3,3))==-1 &&
                 RingSurface.Hit(RingSurface.Polar(22.5,110))==-1,"center, transparent outside and gaps are not dispatch targets");
 
@@ -128,7 +137,7 @@ namespace CommandRing
                 "when reconfigured or settings open, suppress only the already captured up and do not trigger");
 
             c=RingConfig.Defaults();
-            var surface=new RingSurface(c.Slots,false);
+            var surface=new RingSurface(c.ActiveSlots,false);
             var events=new System.Collections.Generic.List<int>();
             surface.Pick=events.Add;
             var center=new Point(170,170);
@@ -145,7 +154,7 @@ namespace CommandRing
             {
                 var work=monitors[i].WorkingArea;
                 var point=new PixelPoint(work.Right-2,work.Bottom-2);
-                var menu=new RingWindow(c.Slots,point,true);
+                var menu=new RingWindow(c.ActiveSlots,point,true);
                 int calls=0;
                 menu.Picked+=(_,__)=>calls++;
                 menu.Display();
@@ -175,7 +184,7 @@ namespace CommandRing
             using(var watcher=new MouseInput(Application.Current.Dispatcher,_=>throw new InvalidOperationException("outside press dispatched a hotkey")))
             {
                 beneath.RootVisual=new System.Windows.Controls.Border {Background=Brushes.SlateGray};
-                var circle=new RingWindow(c.Slots,centerScreen,true);
+                var circle=new RingWindow(c.ActiveSlots,centerScreen,true);
                 int calls=0;
                 bool closed=false;
                 circle.Picked+=(_,__)=>calls++;

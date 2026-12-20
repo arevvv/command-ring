@@ -28,7 +28,8 @@ namespace CommandRing
         readonly StackPanel actionCaptureGroup;
         readonly Ellipse captureStatus;
         readonly TextBox name, value;
-        readonly ComboBox kind, key;
+        readonly ComboBox kind,key,sectorCount;
+        readonly TextBlock ringGuide;
         readonly Grid valueEditors;
         readonly StackPanel valueGroup;
         readonly RingSurface ring;
@@ -37,7 +38,7 @@ namespace CommandRing
         SectorDraft[] sectors;
         Slot[] previews;
         string binding, themeId;
-        int selected;
+        int selected,activeCount;
         bool capturing, actionRecording, customArming, assigning;
         Key awaitingRelease=Key.None;
 
@@ -116,20 +117,27 @@ namespace CommandRing
             mapHead.ColumnDefinitions.Add(new ColumnDefinition());
             mapHead.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
             mapHead.Children.Add(Label("Секторы",16,"Text",FontWeights.SemiBold));
-            var mapTag=Label("01–08",11,"Accent",FontWeights.SemiBold); mapTag.VerticalAlignment=VerticalAlignment.Center;
-            mapTag.FontFamily=new FontFamily("Consolas"); Place(mapHead,mapTag,1); map.Children.Add(mapHead);
-            var mapInfo=Label("Нажмите на сектор, чтобы изменить команду.",12,"Muted");
+            var countRow=new StackPanel {Orientation=Orientation.Horizontal};
+            var countLabel=Label("Количество",12,"Muted");countLabel.VerticalAlignment=VerticalAlignment.Center;
+            countLabel.Margin=new Thickness(0,0,7,0);countRow.Children.Add(countLabel);
+            sectorCount=new ComboBox {ItemsSource=Enumerable.Range(RingConfig.MinActiveSlots,
+                RingConfig.MaxActiveSlots-RingConfig.MinActiveSlots+1).ToArray(),Width=56,MinHeight=27};
+            RefStyle(sectorCount,typeof(ComboBox));
+            AutomationProperties.SetName(sectorCount,"Количество активных секторов");
+            sectorCount.ToolTip="От 3 до 12. Команды скрытых секторов сохраняются.";
+            countRow.Children.Add(sectorCount);Place(mapHead,countRow,1);map.Children.Add(mapHead);
+            var mapInfo=Label("Выберите сектор. Скрытые команды сохраняются.",12,"Muted");
             mapInfo.Margin=new Thickness(0,3,0,4); map.Children.Add(mapInfo);
-            ring=new RingSurface(config.Slots,true,SettingsTheme.Resolve(config.Theme),settingsPreview:true)
+            ring=new RingSurface(config.Slots,true,SettingsTheme.Resolve(config.Theme),settingsPreview:true,activeCount:config.ActiveCount)
                 {Width=RingWindow.Side,Height=RingWindow.Side};
             ring.Pick=SelectSector;
             AutomationProperties.SetName(ring,"Выбор сектора кольца. Стрелки или цифры от 1 до 8 выбирают сектор для редактирования.");
             var view=new Viewbox {Child=ring,Stretch=Stretch.Uniform,MaxWidth=282,Height=282,
                 HorizontalAlignment=HorizontalAlignment.Stretch};
             map.Children.Add(view);
-            var mapFoot=Label("Стрелки и клавиши 1–8 тоже выбирают сектор",11,"Quiet");
-            mapFoot.TextAlignment=TextAlignment.Center; mapFoot.Margin=new Thickness(0,5,0,0);
-            map.Children.Add(mapFoot);
+            ringGuide=Label("",11,"Quiet");
+            ringGuide.TextAlignment=TextAlignment.Center; ringGuide.Margin=new Thickness(0,5,0,0);
+            map.Children.Add(ringGuide);
             columns.Children.Add(Card(map));
 
             var editor=new StackPanel {Margin=new Thickness(17,14,17,13)};
@@ -198,6 +206,10 @@ namespace CommandRing
             Set(config);
             if(!hotkeyActive) ShowError("Текущая привязка недоступна. Кольцо можно открыть из трея.");
 
+            sectorCount.SelectionChanged+=(_,__)=>
+            {
+                if(!assigning && sectorCount.SelectedItem is int count)ChangeActiveCount(count);
+            };
             name.TextChanged+=(_,__)=>EditorChanged();
             value.TextChanged+=(_,__)=>EditorChanged();
             key.SelectionChanged+=(_,__)=>ActionChoiceChanged();
@@ -303,18 +315,43 @@ namespace CommandRing
             binding=config.Hotkey;
             sectors=config.Slots.Select(s=>new SectorDraft(s)).ToArray();
             selected=0;
+            activeCount=config.ActiveCount;
             previews=sectors.Select(s=>s.AsSlot()).ToArray();
-            ring.UpdateSlots(previews);
-            ring.SetSelected(selected);
+            SyncActiveCount();
             SetTheme(config.Theme);
             LoadEditor();
             UpdateCapture();
             ShowError("");
         }
 
+        void SyncActiveCount()
+        {
+            assigning=true;
+            try {sectorCount.SelectedItem=activeCount;}
+            finally {assigning=false;}
+            ring.UpdateSlots(previews,activeCount);
+            ring.SetSelected(selected);
+            ringGuide.Text=activeCount>9?"1–9 или стрелки; 10–12 доступны стрелками и мышью":
+                "Стрелки или клавиши 1–"+activeCount+" выбирают сектор";
+            footerHint.Text="Секторов: "+activeCount+" · изменения применятся после сохранения";
+            AutomationProperties.SetName(ring,"Выбор сектора кольца. Активных: "+activeCount+
+                ". Стрелки или цифры до девяти выбирают сектор для редактирования.");
+        }
+
+        void ChangeActiveCount(int count)
+        {
+            if(count<RingConfig.MinActiveSlots || count>RingConfig.MaxActiveSlots || count==activeCount)return;
+            if(capturing || customArming)FinishCapture(null);
+            ReadEditor();
+            activeCount=count;
+            selected=Math.Min(selected,activeCount-1);
+            SyncActiveCount();
+            LoadEditor();
+        }
+
         void SelectSector(int index)
         {
-            if(index<0 || index>=sectors.Length || index==selected)return;
+            if(index<0 || index>=activeCount || index==selected)return;
             if(capturing || customArming) FinishCapture(null);
             ReadEditor();
             selected=index;
@@ -341,7 +378,7 @@ namespace CommandRing
         void RefreshPreview()
         {
             previews[selected]=sectors[selected].AsSlot();
-            ring.UpdateSlots(previews);
+            ring.UpdateSlots(previews,activeCount);
         }
 
         void LoadEditor()
@@ -608,7 +645,7 @@ namespace CommandRing
                 MessageBox.Show(this,"Нажатие колёсика будет открывать кольцо вместо обычного среднего клика. Прокрутка колёсиком не изменится. Назначить всё равно?",
                     "Средняя кнопка мыши",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
             ReadEditor();
-            var candidate=new RingConfig {Hotkey=binding,Theme=themeId,Slots=sectors.Select(x=>x.AsSlot()).ToArray()};
+            var candidate=new RingConfig {Hotkey=binding,Theme=themeId,ActiveCount=activeCount,Slots=sectors.Select(x=>x.AsSlot()).ToArray()};
             var message=save(candidate);
             if(message==null) Close(); else ShowError(message);
         }
@@ -650,11 +687,13 @@ namespace CommandRing
         internal string TestCurrentTheme=>themeId;
         internal void TestSector(int value)=>SelectSector(value);
         internal int TestSelectedIndex=>selected;
+        internal int TestActiveCount=>activeCount;
+        internal void TestSetCount(int count)=>sectorCount.SelectedItem=count;
         internal void TestSave()=>TrySave();
         internal void TestKind(int index)=>kind.SelectedIndex=index;
         internal void TestClickSector(int index)
         {
-            var point=RingSurface.Polar(index*45,110);
+            var point=RingSurface.Polar(RingSurface.SectorAngle(index,activeCount),110);
             ring.TestClick(point,point);
         }
         internal bool TestRouteRingKey(PresentationSource source,Key choice)

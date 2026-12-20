@@ -22,17 +22,44 @@ namespace CommandRing
     [DataContract]
     internal sealed class RingConfig
     {
+        internal const int MinActiveSlots = 3, DefaultActiveSlots = 8, MaxActiveSlots = 12;
+
+        [DataMember(Name="ActiveCount",EmitDefaultValue=false)] int? activeCount;
         [DataMember] public int Version = 1;
         [DataMember] public string Hotkey = "Ctrl+Alt+Space";
         [DataMember(EmitDefaultValue=false)] public string Theme = SettingsTheme.Graphite;
         [DataMember] public Slot[] Slots;
+
+        internal int ActiveCount { get => activeCount ?? DefaultActiveSlots; set => activeCount = value; }
+
+        internal Slot[] ActiveSlots
+        {
+            get
+            {
+                var active = new Slot[ActiveCount];
+                Array.Copy(Slots, active, active.Length);
+                return active;
+            }
+        }
+
+        internal static bool IsActiveCount(int count) => count >= MinActiveSlots && count <= MaxActiveSlots;
+
+        internal static Slot[] ExtendLegacySlots(Slot[] slots)
+        {
+            // Eight-slot versions had no count and no place to store the four extra commands.
+            var result = new Slot[MaxActiveSlots];
+            Array.Copy(slots, result, DefaultActiveSlots);
+            for (int i = DefaultActiveSlots; i < MaxActiveSlots; i++)
+                result[i] = new Slot("Сектор " + (i + 1), "off", "");
+            return result;
+        }
 
         internal static RingConfig Defaults()
         {
             string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
             return new RingConfig
             {
-                Slots = new[]
+                Slots = ExtendLegacySlots(new[]
                 {
                     new Slot("Копировать", "key", "Ctrl+C"),
                     new Slot("Вставить", "key", "Ctrl+V"),
@@ -42,7 +69,7 @@ namespace CommandRing
                     new Slot("Найти", "key", "Ctrl+F"),
                     new Slot("Выделить всё", "key", "Ctrl+A"),
                     new Slot("Отменить", "key", "Ctrl+Z"),
-                },
+                }),
             };
         }
     }
@@ -114,8 +141,10 @@ namespace CommandRing
         internal static bool Validate(RingConfig input, bool requireFiles, out string error)
         {
             error = null;
-            if (input == null || input.Version != 1 || input.Slots?.Length != 8)
+            if (input == null || input.Version != 1 || input.Slots?.Length != RingConfig.MaxActiveSlots)
             { error = "Некорректные настройки кольца."; return false; }
+            if (!RingConfig.IsActiveCount(input.ActiveCount))
+            { error = "Количество секторов должно быть от 3 до 12."; return false; }
             if (!SettingsTheme.IsKnown(input.Theme))
             { error = "Неизвестная тема оформления."; return false; }
             if (!Trigger.Parse(input.Hotkey,out var trigger))
@@ -123,11 +152,18 @@ namespace CommandRing
             for (int i = 0; i < input.Slots.Length; i++)
             {
                 var s = input.Slots[i];
-                if(s?.Kind=="key" && ActionShortcut.Parse(s.Value,out var action) && action.Conflicts(trigger))
-                {error="Сектор "+(i+1)+": эта комбинация уже открывает кольцо.";return false;}
+                ActionShortcut action = default;
+                bool keyValid = s?.Kind == "key" && ActionShortcut.Parse(s.Value, out action);
+                if (keyValid && action.Conflicts(trigger))
+                {
+                    string location = i >= input.ActiveCount ? "Скрытый сектор " : "Сектор ";
+                    error = location + (i + 1) + ": эта комбинация уже открывает кольцо.";
+                    return false;
+                }
+                // Validate every stored command; a dormant app need not exist until its sector is activated.
                 if (s != null && !string.IsNullOrWhiteSpace(s.Label) && s.Label.Length <= 18 &&
-                    !s.Label.Any(char.IsControl) && ((s.Kind == "key" && ActionShortcut.Parse(s.Value,out _)) ||
-                    (s.Kind == "app" && AppPath(s.Value, requireFiles, out _)) ||
+                    !s.Label.Any(char.IsControl) && (keyValid ||
+                    (s.Kind == "app" && AppPath(s.Value, requireFiles && i < input.ActiveCount, out _)) ||
                     (s.Kind == "url" && Url(s.Value, out _)) ||
                     (s.Kind == "off" && string.IsNullOrEmpty(s.Value))))
                     continue;
@@ -140,6 +176,7 @@ namespace CommandRing
 
     internal sealed class RingStore
     {
+        const int MaxSettingsBytes = 256 * 1024;
         readonly string file;
         readonly DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(RingConfig));
         internal RingStore(string directory) { file = Path.Combine(directory, "settings.json"); }
@@ -152,15 +189,20 @@ namespace CommandRing
                 if (!File.Exists(file)) return RingConfig.Defaults();
                 using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
-                    if (stream.Length > 32 * 1024) throw new InvalidDataException();
+                    if (stream.Length > MaxSettingsBytes) throw new InvalidDataException();
                     var c = serializer.ReadObject(stream) as RingConfig;
-                    // Older or newer theme values must not erase the existing binding or eight slots.
-                    if (c != null) c.Theme = SettingsTheme.Normalize(c.Theme);
+                    if (c != null)
+                    {
+                        // A missing theme or the old eight-slot format doesn't discard existing commands.
+                        c.Theme = SettingsTheme.Normalize(c.Theme);
+                        if (c.Slots?.Length == RingConfig.DefaultActiveSlots && c.ActiveCount <= RingConfig.DefaultActiveSlots)
+                            c.Slots = RingConfig.ExtendLegacySlots(c.Slots);
+                    }
                     if (!Rules.Validate(c, false, out _)) throw new InvalidDataException();
                     return c;
                 }
             }
-            catch (Exception ex) when (ex is IOException || ex is SerializationException ||
+            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is SerializationException ||
                  ex is UnauthorizedAccessException || ex is ArgumentException || ex is FormatException)
             { recovered = true; return RingConfig.Defaults(); }
         }
@@ -173,7 +215,11 @@ namespace CommandRing
             try
             {
                 using (var s = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                { serializer.WriteObject(s, config); s.Flush(true); }
+                {
+                    serializer.WriteObject(s, config);
+                    if (s.Length > MaxSettingsBytes) throw new InvalidDataException("Настройки кольца слишком велики.");
+                    s.Flush(true);
+                }
                 if (File.Exists(file))
                     File.Replace(temp, file, null);
                 else

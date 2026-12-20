@@ -127,8 +127,12 @@ namespace CommandRing
         {
             if(ring!=null) {ring.Dismiss();return;}
             if(busy || disposed || settings!=null) return;
-            var popup=new RingWindow(config.Slots,Native.Cursor(),target.Valid,SettingsTheme.Resolve(config.Theme));
-            popup.Picked=(window,index)=>Dispatch(window,config.Slots[index],target);
+            var visible=config.ActiveSlots;
+            var popup=new RingWindow(visible,Native.Cursor(),target.Valid,SettingsTheme.Resolve(config.Theme));
+            popup.Picked=(window,index)=>
+            {
+                if(index>=0 && index<visible.Length)Dispatch(window,visible[index],target);
+            };
             popup.Closed+=(_,__)=>
             {
                 if(ring!=popup)return;
@@ -201,7 +205,7 @@ namespace CommandRing
                     return "Это сочетание занято. Прежняя привязка не изменилась.";
             }
             try {store.Save(next);}
-            catch(Exception e) when(e is IOException || e is UnauthorizedAccessException || e is System.Runtime.Serialization.SerializationException)
+            catch(Exception e) when(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException || e is System.Runtime.Serialization.SerializationException)
             {
                 if(candidate!=0) Native.UnregisterHotKey(sink.Handle,candidate);
                 mouse.Configure(trigger);
