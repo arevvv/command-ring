@@ -26,6 +26,7 @@ namespace CommandRing
         static readonly Func<uint> ModifierReader=Native.TriggerModifiers;
         readonly Dispatcher dispatcher;
         readonly Action<Native.Foreground> toggle;
+        readonly Func<bool> foregroundExcluded;
         readonly Proc callback;
         readonly MousePair pair=new MousePair();
         readonly MouseHoldGesture hold=new MouseHoldGesture();
@@ -41,12 +42,14 @@ namespace CommandRing
         Native.Foreground captured;
         bool enabled=true, disposed;
         long generation;
+        uint excludedDown;
         internal bool Active => handle!=IntPtr.Zero;
 
         internal MouseInput(Dispatcher dispatcher,Action<Native.Foreground> toggle,
-            Func<HoldActivation,bool> startHold=null,Action<long,PixelPoint,bool> endHold=null)
+            Func<HoldActivation,bool> startHold=null,Action<long,PixelPoint,bool> endHold=null,Func<bool> foregroundExcluded=null)
         {
             this.dispatcher=dispatcher;this.toggle=toggle;this.startHold=startHold;this.endHold=endHold;
+            this.foregroundExcluded=foregroundExcluded;
             callback=Hook;
         }
 
@@ -71,6 +74,14 @@ namespace CommandRing
             if(!allowed)AbandonCurrentHold();
             Trim();
         }
+
+        internal void SuspendActivation()
+        {
+            // An already consumed down still owns its matching up; cancel actions, not the physical pair.
+            generation++;pair.Abandon();AbandonCurrentHold();
+        }
+
+        bool Excluded()=>foregroundExcluded?.Invoke()==true;
 
         internal void CancelGesture(long token)
         {
@@ -106,7 +117,7 @@ namespace CommandRing
         {
             dispatcher.BeginInvoke(new Action(()=>
             {
-                if(disposed || !enabled || !hold.CanShow(activation.Token))return;
+                if(disposed || !enabled || !hold.CanShow(activation.Token) || Excluded())return;
                 StopHoldTimer(holdTimerToken);
                 uint began=unchecked((uint)Environment.TickCount);
                 var timer=new DispatcherTimer(DispatcherPriority.Input,dispatcher){Interval=TimeSpan.FromMilliseconds(20)};
@@ -114,7 +125,7 @@ namespace CommandRing
                 timer.Tick+=(_,__)=>
                 {
                     if(holdTimer!=timer || disposed || !enabled || !hold.CanShow(activation.Token) ||
-                       EscapeDuringHold() || ForegroundAt()!=activation.Foreground)
+                       EscapeDuringHold() || ForegroundAt()!=activation.Foreground || Excluded())
                     {
                         hold.Cancel(activation.Token);
                         StopHoldTimer(activation.Token);
@@ -144,7 +155,7 @@ namespace CommandRing
             dispatcher.BeginInvoke(new Action(()=>
             {
                 StopHoldTimer(token);
-                if(!disposed)endHold?.Invoke(token,pointer,execute && enabled && generation==epoch);
+                if(!disposed)endHold?.Invoke(token,pointer,execute && enabled && generation==epoch && !Excluded());
                 Trim();MaybeExit();
             }),DispatcherPriority.Input);
         }
@@ -161,7 +172,7 @@ namespace CommandRing
 
         void Trim()
         {
-            if(handle!=IntPtr.Zero && outside==null && !binding.IsMouse && !gestureBinding.IsMouse && !pair.Pending && !hold.Pending)
+            if(handle!=IntPtr.Zero && outside==null && !binding.IsMouse && !gestureBinding.IsMouse && !pair.Pending && !hold.Pending && excludedDown==0)
             {
                 UnhookWindowsHookEx(handle); handle=IntPtr.Zero;
             }
@@ -223,6 +234,20 @@ namespace CommandRing
 
         bool HandleButton(PointerButton button,bool down,MouseData data,Func<uint> readModifiers)
         {
+            uint buttonBit=1u<<(int)button;
+            if((excludedDown&buttonBit)!=0)
+            {
+                if(!down){excludedDown&=~buttonBit;Trim();}
+                return false; // The app that received the down owns the matching up, even after focus changes.
+            }
+            bool alreadyOwned=hold.Owns(button) || pair.Owns(button);
+            bool mightActivate=enabled && down && (binding.Mouse==button || gestureBinding.Mouse==button);
+            if((alreadyOwned || mightActivate) && Excluded())
+            {
+                if(!alreadyOwned){excludedDown|=buttonBit;return false;}
+                generation++;pair.Abandon();
+                if(hold.Pending)hold.Cancel(hold.Token); // No UI work from the low-level callback.
+            }
             if(hold.Owns(button))
             {
                 long token=hold.Token;
@@ -264,14 +289,14 @@ namespace CommandRing
                 return false;
             var result=pair.Feed(binding,button,down,readModifiers(),false,enabled);
             if(result==MouseDecision.Pass)return false;
-            if(!wasPending && pair.Pending) captured=Native.CaptureForeground();
+            if(!wasPending && pair.Pending) captured=CaptureForHold();
             if(!pair.Pending)
             {
                 var chosen=captured; captured=default;
                 long epoch=generation;
                 dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if(result==MouseDecision.Trigger && !disposed && enabled && generation==epoch)
+                    if(result==MouseDecision.Trigger && !disposed && enabled && generation==epoch && !Excluded())
                         toggle(chosen);
                     Trim();MaybeExit();
                 }),DispatcherPriority.Input);

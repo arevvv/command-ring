@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -22,7 +22,8 @@ namespace CommandRing
         readonly TextBlock hotkeyText, hotkeyHint, editCue, error, footerHint, selectedTag, editorHint, valueLabel;
         readonly Button captureButton, actionCaptureButton, saveButton, browse;
         readonly Button gestureCaptureButton,gestureOffButton;
-        readonly TextBlock gestureHint,gestureText;
+        readonly TextBlock gestureHint,gestureText,excludedHint;
+        string[] excludedPrograms=Array.Empty<string>();
         readonly Button[] themeButtons=new Button[5];
         static readonly string[] ThemeIds={SettingsTheme.Graphite,SettingsTheme.Lilac,SettingsTheme.Cyberpunk,SettingsTheme.Emerald,SettingsTheme.Amber};
         static readonly string[] ThemeNames={"Графит","Лаванда","Киберпанк","Изумруд","Янтарь"};
@@ -94,7 +95,7 @@ namespace CommandRing
             Grid.SetRow(scroller,1); root.Children.Add(scroller);
 
             var hotCard=new Grid {Margin=new Thickness(15,13,15,12)};
-            for(int i=0;i<3;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+            for(int i=0;i<5;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             hotCard.ColumnDefinitions.Add(new ColumnDefinition());
             hotCard.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
             var hotCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
@@ -137,6 +138,19 @@ namespace CommandRing
             gestureCaptureButton.ToolTip="Mouse4, Mouse5 или колёсико. Можно добавить Ctrl, Alt или Shift.";
             gestureControls.Children.Add(gestureCaptureButton);
             Grid.SetRow(gestureControls,2);Place(hotCard,gestureControls,1);
+
+            var exclusionRule=new Border {Height=1,Margin=new Thickness(0,9,0,9)};
+            Ref(exclusionRule,Border.BackgroundProperty,"Line");
+            Grid.SetColumnSpan(exclusionRule,2);Grid.SetRow(exclusionRule,3);hotCard.Children.Add(exclusionRule);
+            var exclusionCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
+            exclusionCopy.Children.Add(Label("Исключения приложений",15,"Text",FontWeights.SemiBold));
+            excludedHint=Label("",12,"Muted");excludedHint.Margin=new Thickness(0,4,0,0);
+            AutomationProperties.SetLiveSetting(excludedHint,AutomationLiveSetting.Polite);
+            exclusionCopy.Children.Add(excludedHint);Grid.SetRow(exclusionCopy,4);hotCard.Children.Add(exclusionCopy);
+            var editExclusions=MakeButton("Настроить…",EditExclusions);
+            editExclusions.Width=216;editExclusions.Height=36;
+            AutomationProperties.SetName(editExclusions,"Настроить исключения приложений");
+            Grid.SetRow(editExclusions,4);Place(hotCard,editExclusions,1);
 
             body.Children.Add(Card(hotCard));
 
@@ -361,6 +375,8 @@ namespace CommandRing
         {
             if(capturing || customArming) FinishCapture(null);
             binding=config.Hotkey;gestureBinding=config.GestureHotkey;
+            excludedPrograms=Rules.NormalizeExcludedPrograms(config.ExcludedPrograms);
+            UpdateExclusions();
             sectors=config.Slots.Select(s=>new SectorDraft(s)).ToArray();
             selected=0;
             activeCount=config.ActiveCount;
@@ -370,6 +386,21 @@ namespace CommandRing
             LoadEditor();
             UpdateCapture();
             ShowError("");
+        }
+
+        void UpdateExclusions()
+        {
+            excludedHint.Text=excludedPrograms.Length==0 ? "Нет исключений. Кольцо доступно во всех приложениях." :
+                "Кольцо не открывается в выбранных приложениях: "+excludedPrograms.Length+".";
+        }
+
+        void EditExclusions()
+        {
+            if(capturing || customArming)FinishCapture(null);
+            var editor=new ExclusionsWindow(themeId,excludedPrograms) {Owner=this};
+            if(editor.ShowDialog()!=true)return;
+            excludedPrograms=Rules.NormalizeExcludedPrograms(editor.SelectedPrograms);
+            UpdateExclusions();
         }
 
         void SyncActiveCount()
@@ -781,7 +812,8 @@ namespace CommandRing
                     "Жест на колёсике",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
             ReadEditor();
             var candidate=new RingConfig {Hotkey=binding,GestureHotkey=gestureBinding,Theme=themeId,
-                ActiveCount=activeCount,Slots=sectors.Select(x=>x.AsSlot()).ToArray()};
+                ActiveCount=activeCount,Slots=sectors.Select(x=>x.AsSlot()).ToArray(),
+                ExcludedPrograms=excludedPrograms.ToArray()};
             var message=save(candidate);
             if(message==null) Close(); else ShowError(message);
         }
@@ -835,6 +867,11 @@ namespace CommandRing
         internal int TestActiveCount=>activeCount;
         internal void TestSetCount(int count)=>sectorCount.SelectedItem=count;
         internal void TestSave()=>TrySave();
+        internal void TestSetExcludedPrograms(params string[] programs)
+        {
+            excludedPrograms=Rules.NormalizeExcludedPrograms(programs);UpdateExclusions();
+        }
+        internal string[] TestExcludedPrograms()=>excludedPrograms.ToArray();
         internal void TestKind(int index)=>kind.SelectedIndex=index;
         internal bool TestApplyStartApp(InstalledApp app)=>ApplyStartApp(app);
         internal string TestStartAppName=>startAppName.Text;
