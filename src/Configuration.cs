@@ -122,10 +122,11 @@ namespace CommandRing
             {
                 var full = Path.GetFullPath(text);
                 if (!string.Equals(Path.GetExtension(full), ".exe", StringComparison.OrdinalIgnoreCase)) return false;
-                var type = new DriveInfo(Path.GetPathRoot(full)).DriveType;
-                if (type != DriveType.Fixed && type != DriveType.Removable && type != DriveType.CDRom) return false;
+                // A stored path is not a launch. At login a fixed/removable drive can still be offline.
                 if (requireFile)
                 {
+                    var type = new DriveInfo(Path.GetPathRoot(full)).DriveType;
+                    if (type != DriveType.Fixed && type != DriveType.Removable && type != DriveType.CDRom) return false;
                     if (!File.Exists(full)) return false;
                     // Do not follow an executable or a directory redirect to another location.
                     if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return false;
@@ -140,7 +141,7 @@ namespace CommandRing
             { return false; }
         }
 
-        internal static bool Validate(RingConfig input, bool requireFiles, out string error)
+        internal static bool Validate(RingConfig input, bool requireFiles, out string error, RingConfig previous = null)
         {
             error = null;
             if (input == null || input.Version != 1 || input.Slots?.Length != RingConfig.MaxActiveSlots)
@@ -175,10 +176,12 @@ namespace CommandRing
                     error = location + (i + 1) + ": эта комбинация уже открывает кольцо.";
                     return false;
                 }
-                // Validate every stored command; a dormant app need not exist until its sector is activated.
+                // Keep an already-saved command when its drive is temporarily absent.
+                bool unchangedApp = s?.Kind == "app" && previous?.Slots != null && previous.Slots.Any(old =>
+                    old?.Kind == "app" && string.Equals(old.Value, s.Value, StringComparison.OrdinalIgnoreCase));
                 if (s != null && !string.IsNullOrWhiteSpace(s.Label) && s.Label.Length <= 18 &&
                     !s.Label.Any(char.IsControl) && (keyValid || registeredApp ||
-                    (s.Kind == "app" && AppPath(s.Value, requireFiles && i < input.ActiveCount, out _)) ||
+                    (s.Kind == "app" && AppPath(s.Value, requireFiles && !unchangedApp && i < input.ActiveCount, out _)) ||
                     (s.Kind == "url" && Url(s.Value, out _)) ||
                     (s.Kind == "off" && string.IsNullOrEmpty(s.Value))))
                     continue;
@@ -189,62 +192,244 @@ namespace CommandRing
         }
     }
 
+    internal enum StorageLoad { Primary, Backup, IndependentBackup, Empty, Unreadable }
     internal sealed class RingStore
     {
         const int MaxSettingsBytes = 256 * 1024;
-        readonly string file;
+        enum ReadState { Missing, Valid, Invalid, Busy }
+        readonly string file, backup, lockFile, recovery;
+        readonly bool wantRecovery;
         readonly DataContractJsonSerializer serializer = new DataContractJsonSerializer(typeof(RingConfig));
-        internal RingStore(string directory) { file = Path.Combine(directory, "settings.json"); }
+        internal StorageLoad LastLoad { get; private set; }
+        ReadState? lastPrimary;
+
+        internal static RingStore ForCurrentUser()
+        {
+            string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolderOption.DoNotVerify);
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile,
+                Environment.SpecialFolderOption.DoNotVerify);
+            string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData,
+                Environment.SpecialFolderOption.DoNotVerify);
+            string external = UserRecoveryDirectory(profile, roaming);
+            if (external!=null && AbsolutePath(root))
+            {
+                string localProduct=Path.Combine(Path.GetFullPath(root),"CommandRing")+Path.DirectorySeparatorChar;
+                if(external.StartsWith(localProduct,StringComparison.OrdinalIgnoreCase)) external=null;
+            }
+            return new RingStore(AbsolutePath(root) && !IsVolumeRoot(root) ? Path.Combine(root,"CommandRing") : null, external, true);
+        }
+
+        static bool AbsolutePath(string path)
+        {
+            return !string.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path) && Path.GetPathRoot(path).Length >= 3;
+        }
+
+        static bool IsVolumeRoot(string path) => string.Equals(
+            Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar),
+            Path.GetPathRoot(path).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+
+        internal static string UserRecoveryDirectory(string profile, string roaming)
+        {
+            // Do not guess USERPROFILE, search for other users, or use a redirected network or volume root.
+            if (!AbsolutePath(profile) || !AbsolutePath(roaming) || profile.StartsWith(@"\\") || roaming.StartsWith(@"\\")
+                || IsVolumeRoot(profile) || IsVolumeRoot(roaming)) return null;
+            string home = Path.GetFullPath(profile).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string appData = Path.GetFullPath(roaming);
+            if (!appData.StartsWith(home, StringComparison.OrdinalIgnoreCase)) return null;
+            return Path.Combine(appData, "CommandRing", "Recovery");
+        }
+
+        internal RingStore(string directory) : this(directory,null,false) { }
+
+        internal RingStore(string directory,string recoveryDirectory,bool wantRecovery=true)
+        {
+            this.wantRecovery=wantRecovery;
+            if(AbsolutePath(recoveryDirectory) && !IsVolumeRoot(recoveryDirectory))
+                recovery = Path.Combine(Path.GetFullPath(recoveryDirectory),"settings.json");
+            // No fallback to a shortcut's Start in directory, Windows' current folder, or another user.
+            if (!AbsolutePath(directory)) return;
+            file = Path.Combine(Path.GetFullPath(directory), "settings.json");
+            backup = file + ".bak";
+            lockFile = file + ".lock";
+        }
+
+        ReadState Read(string path, out RingConfig result)
+        {
+            result = null;
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                    {
+                        if (stream.Length == 0 || stream.Length > MaxSettingsBytes) return ReadState.Invalid;
+                        var c = serializer.ReadObject(stream) as RingConfig;
+                        if (c != null)
+                        {
+                            c.Theme = SettingsTheme.Normalize(c.Theme);
+                            if (c.Slots?.Length == RingConfig.DefaultActiveSlots && c.ActiveCount <= RingConfig.DefaultActiveSlots)
+                                c.Slots = RingConfig.ExtendLegacySlots(c.Slots);
+                        }
+                        if (!Rules.Validate(c, false, out _)) return ReadState.Invalid;
+                        result = c;
+                        return ReadState.Valid;
+                    }
+                }
+                catch (FileNotFoundException) { return ReadState.Missing; }
+                catch (DirectoryNotFoundException) { return ReadState.Missing; }
+                catch (IOException e)
+                {
+                    int winError = e.HResult & 0xFFFF;
+                    if ((winError == 32 || winError == 33) && attempt < 4)
+                        System.Threading.Thread.Sleep(35);
+                    else
+                        return ReadState.Busy;
+                }
+                catch (UnauthorizedAccessException) { return ReadState.Busy; }
+                catch (System.Security.SecurityException) { return ReadState.Busy; }
+                catch (Exception e) when (e is SerializationException || e is System.Xml.XmlException ||
+                    e is ArgumentException || e is FormatException || e is OverflowException)
+                { return ReadState.Invalid; }
+            }
+        }
 
         internal RingConfig Load(out bool recovered)
         {
-            recovered = false;
-            try
+            LastLoad = StorageLoad.Unreadable;
+            recovered = true;
+            RingConfig c = null;
+            var primaryState = file == null ? ReadState.Busy : Read(file, out c);
+            lastPrimary = primaryState;
+            if (primaryState == ReadState.Valid)
             {
-                if (!File.Exists(file)) return RingConfig.Defaults();
-                using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
-                {
-                    if (stream.Length > MaxSettingsBytes) throw new InvalidDataException();
-                    var c = serializer.ReadObject(stream) as RingConfig;
-                    if (c != null)
-                    {
-                        // A missing theme or the old eight-slot format doesn't discard existing commands.
-                        c.Theme = SettingsTheme.Normalize(c.Theme);
-                        if (c.Slots?.Length == RingConfig.DefaultActiveSlots && c.ActiveCount <= RingConfig.DefaultActiveSlots)
-                            c.Slots = RingConfig.ExtendLegacySlots(c.Slots);
-                    }
-                    if (!Rules.Validate(c, false, out _)) throw new InvalidDataException();
-                    return c;
-                }
+                recovered = false; LastLoad = StorageLoad.Primary;
+                return c;
             }
-            catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is SerializationException ||
-                 ex is UnauthorizedAccessException || ex is ArgumentException || ex is FormatException)
-            { recovered = true; return RingConfig.Defaults(); }
+
+            if (primaryState==ReadState.Busy) return RingConfig.Defaults();
+            var backupState = backup == null ? ReadState.Busy : Read(backup, out c);
+            if (backupState == ReadState.Valid)
+            { LastLoad = StorageLoad.Backup; return c; }
+
+            if (backupState==ReadState.Busy) return RingConfig.Defaults();
+            ReadState external = ReadState.Missing, previous = ReadState.Missing;
+            if (recovery != null)
+            {
+                external=Read(recovery,out c);
+                if (external==ReadState.Busy) return RingConfig.Defaults();
+                if (external!=ReadState.Valid) previous=Read(recovery+".previous",out c);
+                if (external==ReadState.Valid || previous==ReadState.Valid)
+                { LastLoad=StorageLoad.IndependentBackup; return c; }
+            }
+            if (primaryState == ReadState.Missing && backupState == ReadState.Missing &&
+                external==ReadState.Missing && previous==ReadState.Missing)
+            { recovered = false; LastLoad = StorageLoad.Empty; }
+            return RingConfig.Defaults();
         }
 
-        internal void Save(RingConfig config)
+        // Deliberate one-time migration: only a valid local primary, no guessed path,
+        // never replace an existing external generation. Normal startup is read-only.
+        internal bool ProtectExisting()
         {
-            if (!Rules.Validate(config, true, out var error)) throw new InvalidDataException(error);
-            Directory.CreateDirectory(Path.GetDirectoryName(file));
-            string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            if(file==null || recovery==null || Read(file,out var c)!=ReadState.Valid) return false;
+            if(Read(recovery,out _)!=ReadState.Missing || Read(recovery+".previous",out _)!=ReadState.Missing) return false;
+            return WriteRecovery(c,true);
+        }
+
+        bool WriteRecovery(RingConfig config, bool seedOnly)
+        {
+            if (recovery==null) return !wantRecovery;
+            string stage = recovery + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                using (var s = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    serializer.WriteObject(s, config);
-                    if (s.Length > MaxSettingsBytes) throw new InvalidDataException("Настройки кольца слишком велики.");
-                    s.Flush(true);
-                }
-                if (File.Exists(file))
-                    File.Replace(temp, file, null);
+                Directory.CreateDirectory(Path.GetDirectoryName(recovery));
+                Stage(stage, config);
+                // Move is no-overwrite; a concurrently seeded file always wins.
+                if (seedOnly) File.Move(stage, recovery);
                 else
-                    File.Move(temp, file);
+                {
+                    ReadState old=Read(recovery,out _);
+                    if (old==ReadState.Busy) return false;
+                    if (old==ReadState.Missing) File.Move(stage,recovery);
+                    else File.Replace(stage,recovery,old==ReadState.Valid ? recovery+".previous" : null);
+                }
+                return true;
             }
-            finally
+            catch(Exception e) when (e is IOException || e is UnauthorizedAccessException || e is System.Security.SecurityException)
+            { return false; }
+            finally { Cleanup(stage); }
+        }
+
+        // true only if the primary and both configured backups were published.
+        // If a second promotion fails, the primary is already saved and remains valid.
+        internal bool Save(RingConfig config)
+        {
+            if (file == null) throw new IOException("Windows не указала папку профиля.");
+            if (!Rules.Validate(config, false, out var error)) throw new InvalidDataException(error);
+            if (LastLoad==StorageLoad.Unreadable && lastPrimary.HasValue)
+                throw new IOException("Хранилище недоступно. Временная раскладка не будет сохранена.");
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+
+            // Only one writer at a time even across sessions. Readers see either complete file.
+            using (new FileStream(lockFile, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None))
             {
-                try { if (File.Exists(temp)) File.Delete(temp); } catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                var old = Read(file, out _);
+                if (LastLoad==StorageLoad.Empty && recovery!=null &&
+                    (Read(recovery,out _)==ReadState.Valid || Read(recovery+".previous",out _)==ReadState.Valid))
+                    throw new IOException("Появилась сохранённая раскладка. Перезапустите приложение.");
+                if (old == ReadState.Busy || (old == ReadState.Valid && lastPrimary.HasValue && lastPrimary.Value != ReadState.Valid))
+                    throw new IOException("Настройки изменились или заняты. Перезапустите приложение перед сохранением.");
+
+                string suffix = "." + Guid.NewGuid().ToString("N") + ".tmp";
+                string stage = file + suffix, stageBackup = backup + suffix;
+                try
+                {
+                    Stage(stage, config);
+                    Stage(stageBackup, config);
+
+                    if (old == ReadState.Missing)
+                        File.Move(stage, file);
+                    else if (old == ReadState.Invalid)
+                        File.Replace(stage, file, file + ".corrupt-" + Guid.NewGuid().ToString("N"));
+                    else
+                        File.Replace(stage, file, backup);
+
+                    LastLoad = StorageLoad.Primary;
+                    lastPrimary = ReadState.Valid;
+                    bool externalSaved = WriteRecovery(config,false);
+                    try
+                    {
+                        if (File.Exists(backup)) File.Replace(stageBackup, backup, null);
+                        else File.Move(stageBackup, backup);
+                        return externalSaved;
+                    }
+                    catch (IOException) { return false; }
+                    catch (UnauthorizedAccessException) { return false; }
+                }
+                finally
+                {
+                    Cleanup(stage);
+                    Cleanup(stageBackup);
+                }
             }
+        }
+
+        void Stage(string path, RingConfig config)
+        {
+            using (var s = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                serializer.WriteObject(s, config);
+                if (s.Length > MaxSettingsBytes) throw new InvalidDataException("Настройки кольца слишком велики.");
+                s.Flush(true);
+            }
+        }
+
+        static void Cleanup(string path)
+        {
+            try { File.Delete(path); } catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Security.SecurityException) { }
         }
     }
 }

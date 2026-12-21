@@ -24,6 +24,16 @@ namespace CommandRing
         {
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa-storage")
+            {
+                Environment.ExitCode = StorageValidation.Run(args[1]);
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--qa-storage-read")
+            {
+                Environment.ExitCode = StorageValidation.Probe(args[1]);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--qa-gesture")
             {
                 GestureValidation.Run(args[1]);
@@ -40,6 +50,11 @@ namespace CommandRing
                 return;
             }
 #endif
+            if(args.Length==1 && args[0]=="--protect-current-settings")
+            {
+                Environment.ExitCode=RingStore.ForCurrentUser().ProtectExisting()?0:3;
+                return;
+            }
             using (var identity = WindowsIdentity.GetCurrent())
             using (var mutex = new Mutex(true, @"Local\CommandRing." + identity.User.Value, out bool first))
             {
@@ -79,12 +94,12 @@ namespace CommandRing
         internal TrayController(Application app)
         {
             this.app=app;
-            store=new RingStore(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CommandRing"));
+            store=RingStore.ForCurrentUser();
         }
 
         internal void Start()
         {
-            config=store.Load(out bool recovered);
+            config=store.Load(out _);
             sink=CreateSink();
             sink.AddHook(Messages);
             mouse=new MouseInput(app.Dispatcher,Toggle,BeginHeldGesture,EndHeldGesture);
@@ -109,8 +124,12 @@ namespace CommandRing
                 Tell("Не удалось подключить сочетание. Откройте настройки через значок возле часов.");
             else if(gestureTrigger.IsMouse && !mouse.Active)
                 Tell("Не удалось подключить жест удержания. Обычный вызов доступен.");
-            else if(recovered)
-                Tell("Не удалось прочитать настройки. Использую значения по умолчанию.");
+            if(store.LastLoad==StorageLoad.IndependentBackup)
+                Tell("Раскладка восстановлена из отдельной копии профиля.");
+            else if(store.LastLoad==StorageLoad.Backup)
+                Tell("Настройки открыты из резервной копии. Исходный файл не изменён.");
+            else if(store.LastLoad==StorageLoad.Unreadable)
+                Tell("Настройки пока не читаются. Перезапустите кольцо, когда файл станет доступен. Данные не изменены.");
         }
 
         internal static HwndSource CreateSink() =>
@@ -159,6 +178,7 @@ namespace CommandRing
         bool OpenRing(Native.Foreground target,PixelPoint pointer,long heldToken)
         {
             if(ring!=null || busy || disposed || settings!=null) return false;
+            if(!CanOpenProfile()) return false;
             var visible=config.ActiveSlots;
             var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken);
             popup.Picked=(window,index)=>
@@ -202,7 +222,7 @@ namespace CommandRing
                     case "app":
                         await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
                         if (disposed) return;
-                        if (!Rules.AppPath(slot.Value,true,out string path)) {Tell("Программа недоступна. Укажите другой файл .exe в настройках.");break;}
+                        if (!Rules.AppPath(slot.Value,true,out string path)) {Tell("Программа недоступна. Подключите её диск или укажите другой файл .exe.");break;}
                         using (Process.Start(new ProcessStartInfo(path){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(path)})) { }
                         break;
                     case InstalledApps.Kind:
@@ -224,8 +244,16 @@ namespace CommandRing
             finally{busy=false;if(!disposed && settings==null)mouse.SetEnabled(true);}
         }
 
+        bool CanOpenProfile()
+        {
+            if(store.LastLoad!=StorageLoad.Unreadable) return true;
+            Tell("Настройки недоступны. После освобождения файла перезапустите кольцо через значок возле часов.");
+            return false;
+        }
+
         void ShowSettings()
         {
+            if(!CanOpenProfile()) return;
             ring?.Dismiss();
             if(settings!=null){settings.Activate();return;}
             mouse.SetEnabled(false);
@@ -236,7 +264,7 @@ namespace CommandRing
 
         string Save(RingConfig next)
         {
-            if(!Rules.Validate(next,true,out string error) || !Trigger.Parse(next.Hotkey,out var parsed)) return error;
+            if(!Rules.Validate(next,true,out string error,config) || !Trigger.Parse(next.Hotkey,out var parsed)) return error;
             next.Hotkey=parsed.Display;
             Trigger.Parse(next.GestureHotkey,out var parsedGesture);
             next.GestureHotkey=parsedGesture.IsMouse?parsedGesture.Display:null;
@@ -249,7 +277,8 @@ namespace CommandRing
                 if(!Native.TryRegister(sink.Handle,candidate,next.Hotkey))
                     return "Это сочетание занято. Прежняя привязка не изменилась.";
             }
-            try {store.Save(next);}
+            bool backupSaved;
+            try {backupSaved=store.Save(next);}
             catch(Exception e) when(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException || e is System.Runtime.Serialization.SerializationException)
             {
                 if(candidate!=0) Native.UnregisterHotKey(sink.Handle,candidate);
@@ -265,7 +294,9 @@ namespace CommandRing
             {Native.UnregisterHotKey(sink.Handle,registeredId);registeredId=0;}
             mouse.Configure(parsed,parsedGesture);
             trigger=parsed;gestureTrigger=parsedGesture;
-            config=next;Tooltip();return null;
+            config=next;Tooltip();
+            if(!backupSaved)Tell("Настройки сохранены. Не удалось обновить резервную копию.");
+            return null;
         }
 
         void Tell(string description)
