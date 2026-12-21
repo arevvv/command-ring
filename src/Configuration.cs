@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -24,6 +24,7 @@ namespace CommandRing
     internal sealed class RingConfig
     {
         internal const int MinActiveSlots = 3, DefaultActiveSlots = 8, MaxActiveSlots = 12;
+        internal const int MaxExcludedPrograms = 64;
 
         [DataMember(Name="ActiveCount",EmitDefaultValue=false)] int? activeCount;
         [DataMember] public int Version = 1;
@@ -31,6 +32,7 @@ namespace CommandRing
         [DataMember(EmitDefaultValue=false)] public string GestureHotkey;
         [DataMember(EmitDefaultValue=false)] public string Theme = SettingsTheme.Graphite;
         [DataMember] public Slot[] Slots;
+        [DataMember(EmitDefaultValue=false)] public string[] ExcludedPrograms = Array.Empty<string>();
 
         internal int ActiveCount { get => activeCount ?? DefaultActiveSlots; set => activeCount = value; }
 
@@ -139,6 +141,33 @@ namespace CommandRing
             catch (Exception ex) when (ex is IOException || ex is ArgumentException ||
                 ex is UnauthorizedAccessException || ex is NotSupportedException || ex is System.Security.SecurityException)
             { return false; }
+        }
+
+        static readonly char[] InvalidExecutableNameChars=Path.GetInvalidFileNameChars()
+            .Concat(new[]{'\\','/',':','"','<','>','|','*','?'}).Distinct().ToArray();
+
+        internal static bool ExecutableName(string text,out string name)
+        {
+            name=null;
+            string candidate=text?.Trim();
+            if(string.IsNullOrEmpty(candidate) || candidate.Length<=4 || candidate.Length>255 ||
+                !candidate.EndsWith(".exe",StringComparison.OrdinalIgnoreCase) ||
+                candidate.IndexOfAny(InvalidExecutableNameChars)>=0 || candidate.Any(char.IsControl))return false;
+            name=candidate;
+            return true;
+        }
+
+        internal static string[] NormalizeExcludedPrograms(IEnumerable<string> programs)
+        {
+            if(programs==null)return Array.Empty<string>();
+            var result=new List<string>();
+            var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach(string program in programs)
+            {
+                if(ExecutableName(program,out var name) && seen.Add(name))result.Add(name);
+                if(result.Count==RingConfig.MaxExcludedPrograms)break;
+            }
+            return result.ToArray();
         }
 
         internal static bool Validate(RingConfig input, bool requireFiles, out string error, RingConfig previous = null)
@@ -268,6 +297,7 @@ namespace CommandRing
                         if (c != null)
                         {
                             c.Theme = SettingsTheme.Normalize(c.Theme);
+                            c.ExcludedPrograms=Rules.NormalizeExcludedPrograms(c.ExcludedPrograms);
                             if (c.Slots?.Length == RingConfig.DefaultActiveSlots && c.ActiveCount <= RingConfig.DefaultActiveSlots)
                                 c.Slots = RingConfig.ExtendLegacySlots(c.Slots);
                         }
@@ -367,6 +397,7 @@ namespace CommandRing
         {
             if (file == null) throw new IOException("Windows не указала папку профиля.");
             if (!Rules.Validate(config, false, out var error)) throw new InvalidDataException(error);
+            config.ExcludedPrograms=Rules.NormalizeExcludedPrograms(config.ExcludedPrograms);
             if (LastLoad==StorageLoad.Unreadable && lastPrimary.HasValue)
                 throw new IOException("Хранилище недоступно. Временная раскладка не будет сохранена.");
             Directory.CreateDirectory(Path.GetDirectoryName(file));

@@ -204,7 +204,7 @@ namespace CommandRing
                     string badCount=File.ReadAllText(storeFile).Replace("\"ActiveCount\":3","\"ActiveCount\":99");
                     Check(badCount.Contains("\"ActiveCount\":99"));
                     File.WriteAllText(storeFile,badCount);
-                    Check(store.Load(out var badSettings).ActiveCount==8 && badSettings && File.ReadAllText(storeFile)==badCount);
+                    Check(store.Load(out var badSettings).ActiveCount==3 && badSettings && store.LastLoad==StorageLoad.Backup && File.ReadAllText(storeFile)==badCount);
                     File.WriteAllText(log,"PASS defaults, idle/capture render, cancel, keyboard/modified side/middle, rejected LMB and reserved system chord, five palettes + 3/12 real rings, settings and 125% compact rendering, hide/restore after reopening, invalid count intact with fallback, routed selection 9–12, custom menu auto-recording/source conflict/protected chords/Esc/sector persistence, select clickable/keyboard slots, preserve label/path across changes, cancel isolation and theme persistence. Real WPF Click/PreviewKeyDown/PreviewKeyUp/PreviewMouseDown routing with simulated focus (no physical input).\nDONE\n");
                 }
                 catch(Exception e){File.WriteAllText(log,"ERROR "+e.ToString());}
@@ -213,9 +213,9 @@ namespace CommandRing
             app.Run();
         }
 
-        static void Check(bool state)
+        static void Check(bool state, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
         {
-            if(!state)throw new InvalidOperationException("Settings test failed.");
+            if(!state)throw new InvalidOperationException("Settings test failed at line " + line);
         }
 
         static void Render(FrameworkElement view,string output,string filename,double width,double height,int dpi)
