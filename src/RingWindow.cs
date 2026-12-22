@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Controls;
 
 namespace CommandRing
@@ -86,6 +87,7 @@ namespace CommandRing
         {
             new WindowInteropHelper(this).EnsureHandle();
             Native.Place(Handle, pointer, Side);
+            surface.BeginOpening(SystemParameters.ClientAreaAnimation);
             Show();
             Activate();
             surface.Focus();
@@ -122,6 +124,84 @@ namespace CommandRing
         internal Action<int> Pick;
 
         static readonly FontFamily Segoe = new FontFamily("Segoe UI");
+        static readonly Typeface NormalType=new Typeface(Segoe,FontStyles.Normal,FontWeights.Normal,FontStretches.Normal);
+        static readonly Typeface BoldType=new Typeface(Segoe,FontStyles.Normal,FontWeights.SemiBold,FontStretches.Normal);
+        // Keep the 340-DIP HWND and every logical hit boundary fixed. Render transforms only.
+        // Worst painted radii: 164.525 * 1.029 = 169.30; (157 + .625) * 1.038 * 1.029 = 168.36.
+        internal const double OpeningPeak=1.029, PickScale=1.038;
+        const double OpeningStart=.82, BackRadius=164;
+        readonly ScaleTransform opening=new ScaleTransform(1,1,C,C);
+        readonly ScaleTransform[] lifts=new ScaleTransform[RingConfig.MaxActiveSlots];
+        int lifted=-1;
+        double artworkDpi=-1;
+        readonly DrawingGroup[,] wedges=new DrawingGroup[RingConfig.MaxActiveSlots,3];
+        readonly DrawingGroup[] centers=new DrawingGroup[RingConfig.MaxActiveSlots+1];
+        // Non-zero alpha keeps the native layered HWND clickable over its normal disc from frame one.
+        static readonly SolidColorBrush HitDisc=MakeHitDisc();
+        static readonly DoubleAnimationUsingKeyFrames Pop=MakePop();
+
+        static SolidColorBrush MakeHitDisc()
+        {
+            var b=new SolidColorBrush(Color.FromArgb(1,0,0,0)); b.Freeze(); return b;
+        }
+
+        static DoubleAnimationUsingKeyFrames MakePop()
+        {
+            var a=new DoubleAnimationUsingKeyFrames {Duration=TimeSpan.FromMilliseconds(170),FillBehavior=FillBehavior.Stop};
+            a.KeyFrames.Add(new DiscreteDoubleKeyFrame(OpeningStart,KeyTime.FromTimeSpan(TimeSpan.Zero)));
+            a.KeyFrames.Add(new SplineDoubleKeyFrame(OpeningPeak,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(100)),new KeySpline(.18,.75,.30,1)));
+            a.KeyFrames.Add(new SplineDoubleKeyFrame(1,KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(170)),new KeySpline(.20,0,.24,1)));
+            a.Freeze(); return a;
+        }
+
+        static void SetScale(ScaleTransform target,double rest,DoubleAnimationBase motion)
+        {
+            // Replace, rather than compose, even on rapid direction changes.
+            target.ScaleX=target.ScaleY=rest;
+            target.BeginAnimation(ScaleTransform.ScaleXProperty,motion,HandoffBehavior.SnapshotAndReplace);
+            target.BeginAnimation(ScaleTransform.ScaleYProperty,motion,HandoffBehavior.SnapshotAndReplace);
+        }
+
+        internal void BeginOpening(bool animate)
+        {
+            SetScale(opening,1,animate ? Pop : null);
+        }
+
+        void SetLift(int index,bool animate)
+        {
+            if(index==lifted)return;
+            int previous=lifted; lifted=index;
+            if(previous>=0)MoveLift(previous,1,animate);
+            if(index>=0)MoveLift(index,PickScale,animate);
+        }
+
+        void MoveLift(int index,double rest,bool animate)
+        {
+            var t=lifts[index]??(lifts[index]=new ScaleTransform(1,1,C,C));
+            double from=t.ScaleX;
+            DoubleAnimation motion=null;
+            if(animate && Math.Abs(from-rest)>.0001)
+            {
+                motion=new DoubleAnimation(from,rest,TimeSpan.FromMilliseconds(rest>1 ? 80 : 95))
+                { FillBehavior=FillBehavior.Stop,EasingFunction=new QuadraticEase{EasingMode=EasingMode.EaseOut} };
+                motion.Freeze();
+            }
+            SetScale(t,rest,motion);
+        }
+
+        void ClearArtwork()
+        {
+            Array.Clear(wedges,0,wedges.Length);
+            Array.Clear(centers,0,centers.Length);
+            InvalidateVisual();
+        }
+
+        protected override void OnDpiChanged(DpiScale oldDpi,DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi,newDpi);
+            ClearArtwork();
+        }
+
         static readonly StreamGeometry[][] Sectors = new StreamGeometry[RingConfig.MaxActiveSlots + 1][];
         static readonly double[][] CompactLabelWidths = new double[RingConfig.MaxActiveSlots + 1][];
 
@@ -152,7 +232,7 @@ namespace CommandRing
             theme=value??SettingsTheme.Resolve(SettingsTheme.Graphite);
             outerLine=new Pen(theme.RingBorder,1.05); outerLine.Freeze();
             focusLine=new Pen(theme.RingOnPick,1.25); focusLine.Freeze();
-            InvalidateVisual();
+            ClearArtwork();
         }
 
         internal void UpdateSlots(Slot[] value, int? activeCount = null)
@@ -167,7 +247,7 @@ namespace CommandRing
                 if(selected>=next) selected=-1;
             }
             slots=value; count=next;
-            InvalidateVisual();
+            ClearArtwork();
         }
 
         internal void SetSelected(int index)
@@ -238,7 +318,8 @@ namespace CommandRing
             return 12;
         }
 
-        internal bool ReleaseMode { get; set; }
+        bool releaseMode;
+        internal bool ReleaseMode {get=>releaseMode; set {if(releaseMode!=value){releaseMode=value;ClearArtwork();}}}
         internal bool CanExecute(int index)=>Enabled(index);
         bool Enabled(int index) => index >= 0 && index < count &&
             slots[index].Kind != "off" && (slots[index].Kind != "key" || keyCommands);
@@ -247,16 +328,50 @@ namespace CommandRing
         {
             base.OnRender(dc);
             var center=new Point(C,C);
-            dc.DrawEllipse(theme.RingBack,outerLine,center,164,164);
+            var dpi=VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            if(dpi!=artworkDpi)
+            {
+                artworkDpi=dpi;
+                Array.Clear(wedges,0,wedges.Length);
+                Array.Clear(centers,0,centers.Length);
+            }
+            int pick=settingsPreview ? selected : Enabled(hover) ? hover : -1;
+            SetLift(pick,IsLoaded && SystemParameters.ClientAreaAnimation);
+            // Do not transform the FrameworkElement: pointer/keyboard input retains final layout coordinates.
+            dc.DrawEllipse(HitDisc,null,center,BackRadius+.525,BackRadius+.525);
+            dc.PushTransform(opening);
+            dc.DrawEllipse(theme.RingBack,outerLine,center,BackRadius,BackRadius);
             dc.DrawEllipse(theme.RingCore,null,center,Inner-3,Inner-3);
             dc.DrawEllipse(null,outerLine,center,Inner-2,Inner-2);
-            bool compact=count>RingConfig.DefaultActiveSlots;
             for (int i=0;i<count;i++)
             {
-                bool enabled=Enabled(i);
-                bool active=settingsPreview ? i==selected : i==hover && enabled;
-                bool previewHover=settingsPreview && i==hover;
-                dc.DrawGeometry(active ? theme.RingPick : previewHover ? theme.RingHover : theme.RingSector,
+                int state=i==pick ? 2 : settingsPreview && i==hover ? 1 : 0;
+                var t=lifts[i];
+                if(t!=null)dc.PushTransform(t);
+                var drawing=wedges[i,state]??(wedges[i,state]=DrawWedge(i,state));
+                dc.DrawDrawing(drawing);
+                if(t!=null)dc.Pop();
+            }
+            int focus=settingsPreview ? selected : hover;
+            int key=focus<0 ? 0 : focus+1;
+            if(centers[key]==null)
+            {
+                var group=new DrawingGroup();
+                using(var content=group.Open())DrawCenter(content);
+                group.Freeze();
+                centers[key]=group;
+            }
+            dc.DrawDrawing(centers[key]);
+            dc.Pop();
+        }
+
+        DrawingGroup DrawWedge(int i,int state)
+        {
+            var group=new DrawingGroup();
+            using(var dc=group.Open())
+            {
+                bool active=state==2, enabled=Enabled(i), compact=count>RingConfig.DefaultActiveSlots;
+                dc.DrawGeometry(active ? theme.RingPick : state==1 ? theme.RingHover : theme.RingSector,
                     active ? focusLine : null,Sectors[count][i]);
                 var mark=Polar(SectorAngle(i,count),109);
                 var color=active ? theme.RingOnPick : enabled ? theme.Text : theme.RingDisabled;
@@ -268,6 +383,13 @@ namespace CommandRing
                 DrawText(dc,label,mark.X,mark.Y+(compact ? 12 : 15),
                     compact ? (active ? 10.5 : 10) : (active ? 11.6 : 11.1),color,CompactLabelWidths[count][i],true);
             }
+            group.Freeze();
+            return group;
+        }
+
+        void DrawCenter(DrawingContext dc)
+        {
+            bool compact=count>RingConfig.DefaultActiveSlots;
             int focus=settingsPreview ? selected : hover;
             if(compact && focus>=0 && focus<count)
             {
@@ -285,9 +407,9 @@ namespace CommandRing
 
         void DrawText(DrawingContext dc,string text,double x,double y,double size,Brush ink,double width,bool bold,int maxLines=1)
         {
-            var type=new Typeface(Segoe,FontStyles.Normal,bold?FontWeights.SemiBold:FontWeights.Normal,FontStretches.Normal);
+            var type=bold?BoldType:NormalType;
             var f=new FormattedText(text,CultureInfo.GetCultureInfo("ru-RU"),FlowDirection.LeftToRight,
-                type,size,ink,VisualTreeHelper.GetDpi(this).PixelsPerDip)
+                type,size,ink,artworkDpi)
             { TextAlignment=TextAlignment.Center,MaxTextWidth=width,MaxLineCount=maxLines,Trimming=TextTrimming.CharacterEllipsis };
             dc.DrawText(f,new Point(x-width/2,y-f.Height/2));
         }
@@ -316,8 +438,13 @@ namespace CommandRing
                 case "Ctrl+Z":
                 case "Ctrl+Y":
                     Line(-8,-1,0,-1); Line(-8,-1,-3,-6); Line(-8,-1,-3,4);
-                    dc.DrawGeometry(null,pen,Geometry.Parse(string.Format(CultureInfo.InvariantCulture,
-                        "M{0},{1} C{2},{1} {2},{3} {0},{3}",x,y-1,x+10,y+6))); break;
+                    var curve=new StreamGeometry();
+                    using(var c=curve.Open())
+                    {
+                        c.BeginFigure(new Point(x,y-1),false,false);
+                        c.BezierTo(new Point(x+10,y-1),new Point(x+10,y+6),new Point(x,y+6),true,false);
+                    }
+                    curve.Freeze(); dc.DrawGeometry(null,pen,curve); break;
                 default:
                     Rect(-8,-5,16,10);
                     Line(-5,-1,-4,-1); Line(-0.5,-1,0.5,-1); Line(4,-1,5,-1);
@@ -371,6 +498,28 @@ namespace CommandRing
         internal void TestClick(Point down, Point up) { PressAt(down); ReleaseAt(up); }
         internal void TestPress(Point point) => PressAt(point);
         internal void TestRelease(Point point) => ReleaseAt(point);
+        internal DrawingGroup TestPaintAt(Point point)
+        {
+            hover=Hit(point,count);
+            var view=new DrawingGroup();
+            using(var dc=view.Open())OnRender(dc);
+            return view;
+        }
+        internal Drawing TestArtwork(int index,int state)=>wedges[index,state];
+        internal double TestLift(int index)=>lifts[index]?.ScaleX ?? 1;
+        internal double TestLiftRest(int index)=>lifts[index]==null ? 1 :
+            (double)lifts[index].GetAnimationBaseValue(ScaleTransform.ScaleXProperty);
+        internal bool TestPopActive=>opening.HasAnimatedProperties;
+        internal double TestOpeningScale=>opening.ScaleX;
+        internal static double TestPopAt(double ms)
+        {
+            var clock=(AnimationClock)Pop.CreateClock();
+            clock.Controller.Begin();
+            clock.Controller.SeekAlignedToLastTick(TimeSpan.FromMilliseconds(ms),TimeSeekOrigin.BeginTime);
+            double result=clock.CurrentState==ClockState.Stopped ? 1 : Pop.GetCurrentValue(1d,1d,clock);
+            clock.Controller.Remove();
+            return result;
+        }
         internal static double TestLabelWidth(int index,int activeCount) => CompactLabelWidths[activeCount][index];
 #endif
 
