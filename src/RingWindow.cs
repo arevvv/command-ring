@@ -6,6 +6,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace CommandRing
 {
@@ -15,15 +16,20 @@ namespace CommandRing
         readonly RingSurface surface;
         readonly PixelPoint pointer;
         readonly long gestureToken;
+        readonly IntPtr mouseOwner;
+        DispatcherTimer mouseHoldGuard;
         readonly int visibleCount,windowSide;
         bool finished;
         internal Action<RingWindow, int> Picked;
+        internal Action<uint> HoldKeyUp;
         internal IntPtr Handle => new WindowInteropHelper(this).Handle;
 
-        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0,RingAppearance appearance=null)
+        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0,RingAppearance appearance=null,IntPtr mouseOwner=default)
         {
             this.pointer = pointer;
             this.gestureToken=gestureToken;visibleCount=slots.Length;
+            this.mouseOwner=mouseOwner;
+            ShowActivated=gestureToken<=0;
             Title = "Кольцо команд";
             windowSide=(int)Math.Round(Side*(appearance!=null && appearance.IsValid ? appearance.SizePercent : 100)/100d);
             Width = Height = windowSide;
@@ -38,16 +44,17 @@ namespace CommandRing
             surface.SetAppearance(appearance);
             System.Windows.Automation.AutomationProperties.SetName(surface,
                 gestureToken==0?"Кольцо команд. Стрелки и Tab выбирают сектор, Enter выполняет, Esc закрывает.":
-                "Жест кольца. Наведите на сектор и отпустите кнопку мыши. Esc отменяет.");
+                "Наведите на сектор и отпустите кнопку вызова. Esc отменяет.");
             var box = new Viewbox { Child = surface, Stretch = Stretch.Uniform };
             Content = box;
             surface.Pick = Choose;
             Loaded += (_, __) =>
             {
                 Native.Place(Handle, pointer, windowSide);
-                surface.Focus();
+                if(gestureToken<=0)surface.Focus();
             };
             Deactivated += (_, __) => Dismiss();
+            Closed += (_,__) => { mouseHoldGuard?.Stop(); mouseHoldGuard=null; };
             PreviewKeyDown += (_, e) =>
             {
                 if (e.Key == Key.Escape) { e.Handled = true; Dismiss(); }
@@ -55,6 +62,12 @@ namespace CommandRing
             };
             if(gestureToken!=0)
             {
+                if(gestureToken<0)PreviewKeyUp+=(_,e)=>
+                {
+                    var key=e.Key==Key.System?e.SystemKey:e.Key;
+                    e.Handled=true;
+                    HoldKeyUp?.Invoke((uint)KeyInterop.VirtualKeyFromKey(key));
+                };
                 PreviewMouseDown+=(_,e)=>{e.Handled=true;Dismiss();};
                 PreviewMouseUp+=(_,e)=>e.Handled=true;
             }
@@ -65,12 +78,20 @@ namespace CommandRing
         internal void ReleaseGesture(PixelPoint release)
         {
             if(finished || gestureToken==0)return;
-            if(!IsActive || Native.GetForegroundWindow()!=Handle || !Native.GetWindowRect(Handle,out var bounds))
+            if(!HoldContextValid() || !Native.GetWindowRect(Handle,out var bounds))
             {Dismiss();return;}
+            FinishRelease(release,bounds);
+        }
+
+        void FinishRelease(PixelPoint release,PixelRect bounds)
+        {
             int slot=GestureSector(pointer,release,bounds,visibleCount,surface);
             if(slot>=0 && surface.CanExecute(slot))Choose(slot); else Dismiss();
         }
 
+#if VALIDATE
+        internal void TestReleaseInFixture(PixelPoint release,PixelRect bounds)=>FinishRelease(release,bounds);
+#endif
         internal static int GestureSector(PixelPoint origin,PixelPoint release,PixelRect bounds,int count,RingSurface styled=null)
         {
             double side=Math.Min(bounds.Width,bounds.Height);
@@ -92,9 +113,29 @@ namespace CommandRing
             Native.Place(Handle, pointer, windowSide);
             surface.BeginOpening(SystemParameters.ClientAreaAnimation);
             Show();
-            Activate();
-            surface.Focus();
+            if(gestureToken>0)
+            {
+                // A background low-level mouse callback does not own Windows' foreground permission.
+                // Keep the source window in focus and guard the hold only while the popup exists.
+                if(!HoldContextValid()){Dismiss();return;}
+                mouseHoldGuard=new DispatcherTimer(DispatcherPriority.Input,Dispatcher){Interval=TimeSpan.FromMilliseconds(16)};
+                mouseHoldGuard.Tick+=(_,__)=>{if(!HoldContextValid())Dismiss();};
+                mouseHoldGuard.Start();
+            }
+            else
+            {
+                Activate();
+                surface.Focus();
+            }
         }
+
+        internal static bool HoldFocusPermitted(long token,IntPtr source,IntPtr popup,IntPtr foreground,bool active,bool escape)
+        {
+            if(escape || foreground==IntPtr.Zero)return false;
+            return token>0 ? source!=IntPtr.Zero && foreground==source : active && popup!=IntPtr.Zero && foreground==popup;
+        }
+
+        internal bool HoldContextValid()=>!finished && HoldFocusPermitted(gestureToken,mouseOwner,Handle,Native.GetForegroundWindow(),IsActive,Native.EscapeDown());
 
         internal void Dismiss()
         {

@@ -8,7 +8,7 @@ namespace CommandRing
     {
         internal const int HoldMilliseconds=160;
         PointerButton owner;
-        uint downTime;
+        uint downTime,requiredAge;
         bool canceled, shown;
         long serial;
 
@@ -29,13 +29,13 @@ namespace CommandRing
             if(Pending && token==serial)canceled=true;
         }
 
-        internal HoldDecision Feed(Trigger configured,PointerButton button,bool down,uint mods,bool injected,bool enabled,uint time)
+        internal HoldDecision Feed(Trigger configured,PointerButton button,bool down,uint mods,bool injected,bool enabled,uint time,bool immediate=false)
         {
             if(injected || button==PointerButton.None)return HoldDecision.Pass;
             if(Owns(button))
             {
                 if(down)return HoldDecision.Consume;
-                var result=!canceled && shown && enabled && Age(downTime,time)>=HoldMilliseconds?
+                var result=!canceled && shown && enabled && Age(downTime,time)>=requiredAge?
                     HoldDecision.Complete:HoldDecision.Cancel;
                 owner=PointerButton.None;
                 canceled=shown=false;
@@ -43,7 +43,7 @@ namespace CommandRing
             }
             if(Pending || !enabled || !down || !configured.IsMouse || configured.Mouse!=button || configured.Mods!=mods)
                 return HoldDecision.Pass;
-            owner=button;downTime=time;serial++;
+            owner=button;downTime=time;requiredAge=immediate?0u:(uint)HoldMilliseconds;serial++;
             canceled=shown=false;
             return HoldDecision.Arm;
         }
