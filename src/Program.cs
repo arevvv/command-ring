@@ -24,6 +24,11 @@ namespace CommandRing
         {
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa-profiles")
+            {
+                Environment.ExitCode=ProfileValidation.Run(args[1]);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--qa-storage")
             {
                 Environment.ExitCode = StorageValidation.Run(args[1]);
@@ -229,7 +234,9 @@ namespace CommandRing
         {
             if(ring!=null || busy || disposed || settings!=null) return false;
             if(BlocksForeground() || BlocksTarget(target) || !CanOpenProfile()) return false;
-            var visible=config.ActiveSlots;
+            // Resolve once using the actual target captured before the popup takes focus.
+            // Keep the selected commands pinned to that window until the popup closes.
+            var visible=config.SlotsFor(target.Valid?exclusions.ProgramAt(target.Handle):null);
             var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken);
             popup.Picked=(window,index)=>
             {

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -21,10 +21,22 @@ namespace CommandRing
     }
 
     [DataContract]
+    internal sealed class AppProfile
+    {
+        [DataMember] public string Program;
+        [DataMember] public int Count;
+        [DataMember] public Slot[] Slots;
+
+        internal AppProfile Copy() => new AppProfile { Program=Program, Count=Count,
+            Slots=Slots.Select(s=>new Slot(s.Label,s.Kind,s.Value){TargetName=s.TargetName}).ToArray() };
+    }
+
+    [DataContract]
     internal sealed class RingConfig
     {
         internal const int MinActiveSlots = 3, DefaultActiveSlots = 8, MaxActiveSlots = 12;
         internal const int MaxExcludedPrograms = 64;
+        internal const int MaxProfiles = 16;
 
         [DataMember(Name="ActiveCount",EmitDefaultValue=false)] int? activeCount;
         [DataMember] public int Version = 1;
@@ -33,6 +45,14 @@ namespace CommandRing
         [DataMember(EmitDefaultValue=false)] public string Theme = SettingsTheme.Graphite;
         [DataMember] public Slot[] Slots;
         [DataMember(EmitDefaultValue=false)] public string[] ExcludedPrograms = Array.Empty<string>();
+
+        [DataMember(EmitDefaultValue=false)] public AppProfile[] Profiles;
+
+        internal Slot[] SlotsFor(string program)
+        {
+            var profile=Profiles?.FirstOrDefault(p=>string.Equals(p.Program,program,StringComparison.OrdinalIgnoreCase));
+            return profile==null?ActiveSlots:profile.Slots.Take(profile.Count).ToArray();
+        }
 
         internal int ActiveCount { get => activeCount ?? DefaultActiveSlots; set => activeCount = value; }
 
@@ -188,9 +208,27 @@ namespace CommandRing
                 if(trigger.IsMouse && trigger.Mouse==hold.Mouse && trigger.Mods==hold.Mods)
                 {error="Обычный вызов и жест удержания должны использовать разные кнопки или сочетания.";return false;}
             }
-            for (int i = 0; i < input.Slots.Length; i++)
+            var profiles=input.Profiles??Array.Empty<AppProfile>();
+            if(profiles.Length>RingConfig.MaxProfiles || profiles.Any(p=>p==null ||
+                !ExecutableName(p.Program,out var normalized) || normalized!=p.Program || !ExclusionCatalog.IsProfileProgram(normalized) ||
+                !RingConfig.IsActiveCount(p.Count) || p.Slots?.Length!=RingConfig.MaxActiveSlots) ||
+                profiles.Select(p=>p.Program).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=profiles.Length)
+            {error="Некорректные профили приложений.";return false;}
+            var previousSlots=previous==null?Enumerable.Empty<Slot>():
+                previous.Slots.Concat((previous.Profiles??Array.Empty<AppProfile>()).SelectMany(p=>p.Slots));
+            if(!ValidateSlots(input.Slots,input.ActiveCount,trigger,requireFiles,previousSlots,out error))return false;
+            foreach(var p in profiles)
+                if(!ValidateSlots(p.Slots,p.Count,trigger,requireFiles,previousSlots,out error))
+                {error=p.Program+": "+error;return false;}
+            return true;
+        }
+
+        static bool ValidateSlots(Slot[] slots,int count,Trigger trigger,bool requireFiles,IEnumerable<Slot> previousSlots,out string error)
+        {
+            error=null;
+            for (int i = 0; i < slots.Length; i++)
             {
-                var s = input.Slots[i];
+                var s = slots[i];
                 bool registeredApp = s?.Kind == InstalledApps.Kind && InstalledApps.IsId(s.Value) && InstalledApps.IsName(s.TargetName);
                 if(s?.Kind==InstalledApps.Kind && !registeredApp)
                 {
@@ -201,16 +239,16 @@ namespace CommandRing
                 bool keyValid = s?.Kind == "key" && ActionShortcut.Parse(s.Value, out action);
                 if (keyValid && action.Conflicts(trigger))
                 {
-                    string location = i >= input.ActiveCount ? "Скрытый сектор " : "Сектор ";
+                    string location = i >= count ? "Скрытый сектор " : "Сектор ";
                     error = location + (i + 1) + ": эта комбинация уже открывает кольцо.";
                     return false;
                 }
                 // Keep an already-saved command when its drive is temporarily absent.
-                bool unchangedApp = s?.Kind == "app" && previous?.Slots != null && previous.Slots.Any(old =>
+                bool unchangedApp = s?.Kind == "app" && previousSlots.Any(old =>
                     old?.Kind == "app" && string.Equals(old.Value, s.Value, StringComparison.OrdinalIgnoreCase));
                 if (s != null && !string.IsNullOrWhiteSpace(s.Label) && s.Label.Length <= 18 &&
                     !s.Label.Any(char.IsControl) && (keyValid || registeredApp ||
-                    (s.Kind == "app" && AppPath(s.Value, requireFiles && !unchangedApp && i < input.ActiveCount, out _)) ||
+                    (s.Kind == "app" && AppPath(s.Value, requireFiles && !unchangedApp && i < count, out _)) ||
                     (s.Kind == "url" && Url(s.Value, out _)) ||
                     (s.Kind == "off" && string.IsNullOrEmpty(s.Value))))
                     continue;

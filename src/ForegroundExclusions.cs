@@ -71,9 +71,13 @@ namespace CommandRing
 
         internal bool IsExcluded(string[] names,IntPtr window)
         {
-            if(names==null || names.Length==0 || window==IntPtr.Zero)return false;
-            if(GetWindowThreadProcessId(window,out uint pid)==0 || pid==0)return false;
-            if(pid==ownPid)return false;
+            if(names==null || names.Length==0)return false;
+            return Matches(names,ProgramAt(window));
+        }
+
+        internal string ProgramAt(IntPtr window)
+        {
+            if(window==IntPtr.Zero || GetWindowThreadProcessId(window,out uint pid)==0 || pid==0 || pid==ownPid)return null;
             uint now=unchecked((uint)Environment.TickCount);
             if(lastWindow!=window || lastPid!=pid || unchecked(now-lastRead)>=250)
             {
@@ -81,7 +85,7 @@ namespace CommandRing
                 lastName=ProcessBasename(pid);
             }
             // Apply the exception only to an identified executable the user selected.
-            return Matches(names,lastName);
+            return lastName;
         }
 
         static string ProcessBasename(uint pid)

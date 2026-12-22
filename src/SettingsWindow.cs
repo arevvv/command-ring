@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.Linq;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
@@ -31,7 +32,12 @@ namespace CommandRing
         readonly StackPanel actionCaptureGroup;
         readonly Ellipse captureStatus;
         readonly TextBox name, value;
-        readonly ComboBox kind,key,sectorCount;
+        readonly ComboBox kind,key,sectorCount,profileChoice;
+        readonly List<AppProfile> profiles=new List<AppProfile>();
+        Slot[] generalSlots;
+        int generalCount;
+        int editingProfile=-1;
+        bool profileAssigning;
         readonly TextBlock ringGuide;
         readonly Grid valueEditors;
         readonly DockPanel startAppDock;
@@ -154,6 +160,23 @@ namespace CommandRing
 
             body.Children.Add(Card(hotCard));
 
+            var profileRow=new Grid {Margin=new Thickness(15,10,15,10)};
+            profileRow.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            profileRow.ColumnDefinitions.Add(new ColumnDefinition());
+            profileRow.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            var profileLabel=Label("Профиль",14,"Text",FontWeights.SemiBold);
+            profileLabel.VerticalAlignment=VerticalAlignment.Center;
+            profileLabel.Margin=new Thickness(0,0,12,0);
+            profileRow.Children.Add(profileLabel);
+            profileChoice=new ComboBox {MinHeight=36,Margin=new Thickness(0,0,8,0)};
+            RefStyle(profileChoice,typeof(ComboBox));
+            AutomationProperties.SetName(profileChoice,"Профиль команд");
+            profileChoice.ToolTip="Общий набор или команды для выбранного приложения";
+            Place(profileRow,profileChoice,1);
+            Place(profileRow,MakeButton("Приложения…",EditProfiles),2);
+            var profileCard=Card(profileRow);profileCard.Margin=new Thickness(0,13,0,0);
+            body.Children.Add(profileCard);
+
             var columns=new Grid {Margin=new Thickness(0,13,0,0)};
             columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(0.9,GridUnitType.Star)});
             columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(12)});
@@ -257,7 +280,7 @@ namespace CommandRing
             footerHint=Label("Изменения вступят в силу после сохранения",12,"Quiet");
             footCopy.Children.Add(footerHint); footCopy.Children.Add(error); footer.Children.Add(footCopy);
             var buttons=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
-            buttons.Children.Add(MakeButton("По умолчанию",()=>Set(RingConfig.Defaults())));
+            buttons.Children.Add(MakeButton("По умолчанию",ResetCommands));
             buttons.Children.Add(MakeButton("Отмена",Close));
             saveButton=MakeButton("Сохранить",TrySave,true); buttons.Children.Add(saveButton);
             foreach(Button button in buttons.Children) button.Margin=new Thickness(7,0,0,0);
@@ -267,6 +290,11 @@ namespace CommandRing
             if(!hotkeyActive) ShowError("Текущая привязка недоступна. Кольцо можно открыть из трея.");
             else if(!gestureAvailable) ShowError("Windows не подключила кнопку жеста. Обычный вызов доступен.");
 
+            profileChoice.SelectionChanged+=(_,__)=>
+            {
+                if(!profileAssigning && profileChoice.SelectedIndex>=0)
+                    SwitchProfile(profileChoice.SelectedIndex-1);
+            };
             sectorCount.SelectionChanged+=(_,__)=>
             {
                 if(!assigning && sectorCount.SelectedItem is int count)ChangeActiveCount(count);
@@ -377,15 +405,97 @@ namespace CommandRing
             binding=config.Hotkey;gestureBinding=config.GestureHotkey;
             excludedPrograms=Rules.NormalizeExcludedPrograms(config.ExcludedPrograms);
             UpdateExclusions();
-            sectors=config.Slots.Select(s=>new SectorDraft(s)).ToArray();
-            selected=0;
-            activeCount=config.ActiveCount;
-            previews=sectors.Select(s=>s.AsSlot()).ToArray();
-            SyncActiveCount();
+            generalSlots=config.Slots;
+            generalCount=config.ActiveCount;
+            profiles.Clear();
+            profiles.AddRange((config.Profiles??Array.Empty<AppProfile>()).Select(p=>p.Copy()));
+            editingProfile=-1;
+            RefreshProfileChoice();
+            LoadProfileDraft(generalSlots,generalCount);
             SetTheme(config.Theme);
-            LoadEditor();
             UpdateCapture();
             ShowError("");
+        }
+
+        void RefreshProfileChoice()
+        {
+            profileAssigning=true;
+            try
+            {
+                profileChoice.ItemsSource=new[]{"Общий профиль"}.Concat(profiles.Select(p=>p.Program)).ToArray();
+                profileChoice.SelectedIndex=editingProfile+1;
+            }
+            finally {profileAssigning=false;}
+        }
+
+        void LoadProfileDraft(Slot[] slots,int count)
+        {
+            sectors=slots.Select(s=>new SectorDraft(s)).ToArray();
+            activeCount=count;selected=0;
+            previews=sectors.Select(s=>s.AsSlot()).ToArray();
+            SyncActiveCount();
+            LoadEditor();
+        }
+
+        void SaveProfileDraft()
+        {
+            if(capturing || customArming)FinishCapture(null);
+            ReadEditor();
+            var slots=sectors.Select(s=>s.AsSlot()).ToArray();
+            if(editingProfile<0){generalSlots=slots;generalCount=activeCount;}
+            else {profiles[editingProfile].Slots=slots;profiles[editingProfile].Count=activeCount;}
+        }
+
+        void SwitchProfile(int index)
+        {
+            if(index==editingProfile || index< -1 || index>=profiles.Count)return;
+            SaveProfileDraft();
+            editingProfile=index;
+            LoadProfileDraft(index<0?generalSlots:profiles[index].Slots,index<0?generalCount:profiles[index].Count);
+            ShowError("");
+        }
+
+        void EditProfiles()
+        {
+            SaveProfileDraft();
+            string keep=editingProfile<0?null:profiles[editingProfile].Program;
+            var picker=new ExclusionsWindow(themeId,profiles.Select(p=>p.Program).ToArray(),profileMode:true){Owner=this};
+            if(picker.ShowDialog()!=true)return;
+            var names=picker.SelectedPrograms;
+            if(profiles.Any(p=>!names.Contains(p.Program,StringComparer.OrdinalIgnoreCase)) &&
+                MessageBox.Show(this,"Удалённые профили потеряют свои отдельные команды после сохранения. Продолжить?",
+                    "Удаление профилей",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+            ApplyProfilePrograms(names,keep);
+        }
+
+        void ApplyProfilePrograms(string[] names,string keep)
+        {
+            string newest=names.LastOrDefault(n=>!profiles.Any(p=>string.Equals(p.Program,n,StringComparison.OrdinalIgnoreCase)));
+            var next=names.Select(n=>profiles.FirstOrDefault(p=>string.Equals(p.Program,n,StringComparison.OrdinalIgnoreCase))??
+                new AppProfile{Program=n,Count=generalCount,Slots=generalSlots}.Copy()).ToArray();
+            profiles.Clear();profiles.AddRange(next);
+            editingProfile=profiles.FindIndex(p=>string.Equals(p.Program,keep,StringComparison.OrdinalIgnoreCase));
+            if(newest!=null)editingProfile=profiles.FindIndex(p=>string.Equals(p.Program,newest,StringComparison.OrdinalIgnoreCase));
+            RefreshProfileChoice();
+            LoadProfileDraft(editingProfile<0?generalSlots:profiles[editingProfile].Slots,
+                editingProfile<0?generalCount:profiles[editingProfile].Count);
+        }
+
+        void ResetCommands()
+        {
+            if(capturing || customArming)FinishCapture(null);
+            var defaults=RingConfig.Defaults();
+            if(editingProfile<0)
+            {
+                var retained=profiles.Select(p=>p.Copy()).ToArray();
+                defaults.Profiles=retained;
+                Set(defaults);
+            }
+            else
+            {
+                LoadProfileDraft(defaults.Slots,defaults.ActiveCount);
+                ShowError("");
+            }
         }
 
         void UpdateExclusions()
@@ -810,10 +920,10 @@ namespace CommandRing
                 hold.RequiresPlainMouseConfirmation &&
                 MessageBox.Show(this,"Жест заменит обычное нажатие колёсика, даже короткое. Прокрутка не изменится. Назначить всё равно?",
                     "Жест на колёсике",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
-            ReadEditor();
+            SaveProfileDraft();
             var candidate=new RingConfig {Hotkey=binding,GestureHotkey=gestureBinding,Theme=themeId,
-                ActiveCount=activeCount,Slots=sectors.Select(x=>x.AsSlot()).ToArray(),
-                ExcludedPrograms=excludedPrograms.ToArray()};
+                ActiveCount=generalCount,Slots=generalSlots,
+                ExcludedPrograms=excludedPrograms.ToArray(),Profiles=profiles.Count==0?null:profiles.Select(p=>p.Copy()).ToArray()};
             var message=save(candidate);
             if(message==null) Close(); else ShowError(message);
         }
@@ -866,6 +976,12 @@ namespace CommandRing
         internal int TestSelectedIndex=>selected;
         internal int TestActiveCount=>activeCount;
         internal void TestSetCount(int count)=>sectorCount.SelectedItem=count;
+        internal void TestSwitchProfile(int index)=>profileChoice.SelectedIndex=index+1;
+        internal void TestProfilePrograms(params string[] programs)
+        {
+            SaveProfileDraft();
+            ApplyProfilePrograms(programs,editingProfile<0?null:profiles[editingProfile].Program);
+        }
         internal void TestSave()=>TrySave();
         internal void TestSetExcludedPrograms(params string[] programs)
         {
