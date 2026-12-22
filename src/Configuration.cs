@@ -47,6 +47,8 @@ namespace CommandRing
         [DataMember(EmitDefaultValue=false)] public string[] ExcludedPrograms = Array.Empty<string>();
 
         [DataMember(EmitDefaultValue=false)] public AppProfile[] Profiles;
+        [DataMember(EmitDefaultValue=false)] public RingAppearance Appearance;
+        internal RingAppearance EffectiveAppearance=>Appearance?.Copy()??RingAppearance.Defaults();
 
         internal Slot[] SlotsFor(string program)
         {
@@ -197,6 +199,8 @@ namespace CommandRing
             { error = "Некорректные настройки кольца."; return false; }
             if (!RingConfig.IsActiveCount(input.ActiveCount))
             { error = "Количество секторов должно быть от 3 до 12."; return false; }
+            if(input.Appearance!=null && !input.Appearance.IsValid)
+            {error="Некорректные параметры внешнего вида.";return false;}
             if (!SettingsTheme.IsKnown(input.Theme))
             { error = "Неизвестная тема оформления."; return false; }
             if (!Trigger.Parse(input.Hotkey,out var trigger))

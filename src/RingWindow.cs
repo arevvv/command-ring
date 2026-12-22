@@ -15,17 +15,18 @@ namespace CommandRing
         readonly RingSurface surface;
         readonly PixelPoint pointer;
         readonly long gestureToken;
-        readonly int visibleCount;
+        readonly int visibleCount,windowSide;
         bool finished;
         internal Action<RingWindow, int> Picked;
         internal IntPtr Handle => new WindowInteropHelper(this).Handle;
 
-        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0)
+        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0,RingAppearance appearance=null)
         {
             this.pointer = pointer;
             this.gestureToken=gestureToken;visibleCount=slots.Length;
             Title = "Кольцо команд";
-            Width = Height = Side;
+            windowSide=(int)Math.Round(Side*(appearance!=null && appearance.IsValid ? appearance.SizePercent : 100)/100d);
+            Width = Height = windowSide;
             WindowStartupLocation = WindowStartupLocation.Manual;
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
@@ -34,6 +35,7 @@ namespace CommandRing
             ShowInTaskbar = false;
             Topmost = true;
             surface = new RingSurface(slots, keyCommands, theme) { Width = Side, Height = Side, ReleaseMode=gestureToken!=0 };
+            surface.SetAppearance(appearance);
             System.Windows.Automation.AutomationProperties.SetName(surface,
                 gestureToken==0?"Кольцо команд. Стрелки и Tab выбирают сектор, Enter выполняет, Esc закрывает.":
                 "Жест кольца. Наведите на сектор и отпустите кнопку мыши. Esc отменяет.");
@@ -42,7 +44,7 @@ namespace CommandRing
             surface.Pick = Choose;
             Loaded += (_, __) =>
             {
-                Native.Place(Handle, pointer, Side);
+                Native.Place(Handle, pointer, windowSide);
                 surface.Focus();
             };
             Deactivated += (_, __) => Dismiss();
@@ -65,11 +67,11 @@ namespace CommandRing
             if(finished || gestureToken==0)return;
             if(!IsActive || Native.GetForegroundWindow()!=Handle || !Native.GetWindowRect(Handle,out var bounds))
             {Dismiss();return;}
-            int slot=GestureSector(pointer,release,bounds,visibleCount);
+            int slot=GestureSector(pointer,release,bounds,visibleCount,surface);
             if(slot>=0 && surface.CanExecute(slot))Choose(slot); else Dismiss();
         }
 
-        internal static int GestureSector(PixelPoint origin,PixelPoint release,PixelRect bounds,int count)
+        internal static int GestureSector(PixelPoint origin,PixelPoint release,PixelRect bounds,int count,RingSurface styled=null)
         {
             double side=Math.Min(bounds.Width,bounds.Height);
             if(side<=0)return -1;
@@ -79,14 +81,15 @@ namespace CommandRing
             double minimum=16*pixelsPerRingUnit;
             if(dx*dx+dy*dy<minimum*minimum)return -1;
             double left=bounds.Left+(bounds.Width-side)/2d,top=bounds.Top+(bounds.Height-side)/2d;
-            int slot=RingSurface.Hit(new Point((release.X-left)/pixelsPerRingUnit,(release.Y-top)/pixelsPerRingUnit),count);
+            var point=new Point((release.X-left)/pixelsPerRingUnit,(release.Y-top)/pixelsPerRingUnit);
+            int slot=styled!=null ? styled.HitAt(point) : RingSurface.Hit(point,count);
             return slot<0?-1:slot;
         }
 
         internal void Display()
         {
             new WindowInteropHelper(this).EnsureHandle();
-            Native.Place(Handle, pointer, Side);
+            Native.Place(Handle, pointer, windowSide);
             surface.BeginOpening(SystemParameters.ClientAreaAnimation);
             Show();
             Activate();
@@ -205,6 +208,66 @@ namespace CommandRing
         static readonly StreamGeometry[][] Sectors = new StreamGeometry[RingConfig.MaxActiveSlots + 1][];
         static readonly double[][] CompactLabelWidths = new double[RingConfig.MaxActiveSlots + 1][];
 
+        // At most one custom geometry per count is shared across popup openings. Geometry is frozen.
+        // Dragging a settings slider cannot grow the cache, and hover never rebuilds geometry.
+        sealed class Layout
+        {
+            internal readonly int Count,Gap,Corner,Size;
+            internal readonly double HalfGapAngle,Round;
+            internal readonly StreamGeometry[] Shapes;
+            internal readonly double[] Widths;
+            internal Layout(int count,RingAppearance a)
+            {
+                Count=count; Gap=a.GapPercent; Corner=a.CornerRadius; Size=a.SizePercent;
+                HalfGapAngle=HalfGap*Gap/100d;
+                double half=SectorStep(count)/2-HalfGapAngle;
+                // Leave at least 20% of each circular boundary before the two fillets can meet.
+                double s=Math.Sin(.8*half*Math.PI/180);
+                Round=Math.Min(Corner*100d/Size,Math.Min(Inner*s/(1-s),Math.Min(Outer*s/(1+s),(Outer-Inner)/2)));
+                if(Gap==100 && Corner==0)
+                {Shapes=Sectors[count];Widths=CompactLabelWidths[count];return;}
+                Shapes=new StreamGeometry[count]; Widths=new double[count];
+                for(int i=0;i<count;i++)
+                {
+                    Shapes[i]=MakeSector(i,count,HalfGapAngle,Round);
+                    Widths[i]=count<=RingConfig.DefaultActiveSlots ? 82 : FitLabel(i,count,HalfGapAngle);
+                }
+            }
+        }
+        static readonly Layout[] RecentLayouts=new Layout[RingConfig.MaxActiveSlots+1];
+        RingAppearance appearance=RingAppearance.Defaults();
+        Layout layout;
+
+        static Layout For(int n,RingAppearance a)
+        {
+            var cached=RecentLayouts[n];
+            if(cached==null || cached.Gap!=a.GapPercent || cached.Corner!=a.CornerRadius ||
+                (a.CornerRadius!=0 && cached.Size!=a.SizePercent))
+                RecentLayouts[n]=cached=new Layout(n,a);
+            return cached;
+        }
+
+        internal void SetAppearance(RingAppearance value)
+        {
+            var a=value!=null && value.IsValid ? value : RingAppearance.Defaults();
+            var next=For(count,a);
+            double previousOpacity=appearance.OpacityPercent;
+            appearance=a.Copy();
+            if(layout!=next){layout=next;ClearArtwork();}
+            else if(previousOpacity!=a.OpacityPercent)InvalidateVisual();
+        }
+
+        internal int HitAt(Point p)
+        {
+            int hit=Hit(p,count,layout.HalfGapAngle);
+            if(hit<0 || layout.Round<=0)return hit;
+            // The sine/radius test suffices everywhere except in narrow corner bands.
+            double dx=p.X-C, dy=p.Y-C,r2=dx*dx+dy*dy;
+            double nearOuter=Outer-2*layout.Round,nearInner=Inner+2*layout.Round;
+            if(r2>nearInner*nearInner && r2<nearOuter*nearOuter)return hit;
+            return layout.Shapes[hit].FillContains(p,.02,ToleranceType.Absolute) ? hit : -1;
+        }
+
         static RingSurface()
         {
             for (int n = RingConfig.MinActiveSlots; n <= RingConfig.MaxActiveSlots; n++)
@@ -246,7 +309,7 @@ namespace CommandRing
                 hover=press=-1; armed=keyboard=false; Cursor=Cursors.Arrow;
                 if(selected>=next) selected=-1;
             }
-            slots=value; count=next;
+            slots=value; count=next; layout=For(count,appearance);
             ClearArtwork();
         }
 
@@ -273,24 +336,44 @@ namespace CommandRing
         static double SectorStep(int activeCount) => 360d / activeCount;
         internal static double SectorAngle(int index, int activeCount) => index * SectorStep(activeCount);
 
-        static StreamGeometry MakeSector(int i, int activeCount)
+        static StreamGeometry MakeSector(int i, int activeCount,double halfGap=HalfGap,double round=0)
         {
-            double angle=SectorAngle(i, activeCount), half=SectorStep(activeCount)/2-HalfGap;
+            double angle=SectorAngle(i, activeCount), half=SectorStep(activeCount)/2-halfGap;
             double from=angle-half,to=angle+half;
             var g=new StreamGeometry();
             using (var c=g.Open())
             {
-                c.BeginFigure(Polar(from,Inner),true,true);
-                c.LineTo(Polar(from,Outer),true,false);
-                c.ArcTo(Polar(to,Outer),new Size(Outer,Outer),0,false,SweepDirection.Clockwise,true,false);
-                c.LineTo(Polar(to,Inner),true,false);
-                c.ArcTo(Polar(from,Inner),new Size(Inner,Inner),0,false,SweepDirection.Counterclockwise,true,false);
+                if(round<=0)
+                {
+                    c.BeginFigure(Polar(from,Inner),true,true);
+                    c.LineTo(Polar(from,Outer),true,false);
+                    c.ArcTo(Polar(to,Outer),new Size(Outer,Outer),0,false,SweepDirection.Clockwise,true,false);
+                    c.LineTo(Polar(to,Inner),true,false);
+                    c.ArcTo(Polar(from,Inner),new Size(Inner,Inner),0,false,SweepDirection.Counterclockwise,true,false);
+                }
+                else
+                {
+                    // True tangent arcs, not a fat rounded Pen: fill, outline and click shape coincide.
+                    double di=Math.Asin(round/(Inner+round))*180/Math.PI;
+                    double dO=Math.Asin(round/(Outer-round))*180/Math.PI;
+                    double innerFoot=Math.Sqrt(Inner*(Inner+2*round));
+                    double outerFoot=Math.Sqrt(Outer*(Outer-2*round));
+                    var corner=new Size(round,round);
+                    void Fillet(Point end)=>c.ArcTo(end,corner,0,false,SweepDirection.Clockwise,true,true);
+                    c.BeginFigure(Polar(from,innerFoot),true,true);
+                    c.LineTo(Polar(from,outerFoot),true,false); Fillet(Polar(from+dO,Outer));
+                    c.ArcTo(Polar(to-dO,Outer),new Size(Outer,Outer),0,false,SweepDirection.Clockwise,true,true);
+                    Fillet(Polar(to,outerFoot)); c.LineTo(Polar(to,innerFoot),true,false);
+                    Fillet(Polar(to-di,Inner));
+                    c.ArcTo(Polar(from+di,Inner),new Size(Inner,Inner),0,false,SweepDirection.Counterclockwise,true,true);
+                    Fillet(Polar(from,innerFoot));
+                }
             }
             g.Freeze(); return g;
         }
 
         // -2 is the center, -1 is outside the colored sectors or in a gap.
-        internal static int Hit(Point p, int activeCount = RingConfig.DefaultActiveSlots)
+        internal static int Hit(Point p, int activeCount = RingConfig.DefaultActiveSlots,double halfGap=HalfGap)
         {
             if(!RingConfig.IsActiveCount(activeCount)) return -1;
             double x=p.X-C,y=p.Y-C,r=Math.Sqrt(x*x+y*y);
@@ -300,10 +383,10 @@ namespace CommandRing
             double step=SectorStep(activeCount), half=step/2;
             int index=(int)Math.Floor((angle+half)/step)%activeCount;
             double distance=Math.Abs(((angle-SectorAngle(index,activeCount)+540)%360)-180);
-            return distance<=half-HalfGap ? index : -1;
+            return distance<=half-halfGap ? index : -1;
         }
 
-        static double FitLabel(int index,int activeCount)
+        static double FitLabel(int index,int activeCount,double halfGap=HalfGap)
         {
             // Reserve horizontal text room only where all four corners stay in the same sector.
             var p=Polar(SectorAngle(index,activeCount),109);
@@ -311,8 +394,8 @@ namespace CommandRing
             for (double width=64;width>12;width--)
             {
                 double d=width/2;
-                if(Hit(new Point(p.X-d,y-7),activeCount)==index && Hit(new Point(p.X+d,y-7),activeCount)==index &&
-                   Hit(new Point(p.X-d,y+7),activeCount)==index && Hit(new Point(p.X+d,y+7),activeCount)==index)
+                if(Hit(new Point(p.X-d,y-7),activeCount,halfGap)==index && Hit(new Point(p.X+d,y-7),activeCount,halfGap)==index &&
+                   Hit(new Point(p.X-d,y+7),activeCount,halfGap)==index && Hit(new Point(p.X+d,y+7),activeCount,halfGap)==index)
                     return width;
             }
             return 12;
@@ -340,12 +423,27 @@ namespace CommandRing
             // Do not transform the FrameworkElement: pointer/keyboard input retains final layout coordinates.
             dc.DrawEllipse(HitDisc,null,center,BackRadius+.525,BackRadius+.525);
             dc.PushTransform(opening);
+            // Composite the overlapping fills as one layer so the requested 80% really is 80%;
+            // icons and labels are drawn outside this opacity scope at full contrast.
+            bool translucent=appearance.OpacityPercent<100;
+            if(translucent)dc.PushOpacity(appearance.OpacityPercent/100d);
             dc.DrawEllipse(theme.RingBack,outerLine,center,BackRadius,BackRadius);
             dc.DrawEllipse(theme.RingCore,null,center,Inner-3,Inner-3);
             dc.DrawEllipse(null,outerLine,center,Inner-2,Inner-2);
             for (int i=0;i<count;i++)
             {
-                int state=i==pick ? 2 : settingsPreview && i==hover ? 1 : 0;
+                bool active=i==pick;
+                var t=lifts[i];
+                if(t!=null)dc.PushTransform(t);
+                dc.DrawGeometry(active ? theme.RingPick : settingsPreview && i==hover ? theme.RingHover : theme.RingSector,
+                    active ? focusLine : null,layout.Shapes[i]);
+                if(t!=null)dc.Pop();
+            }
+            if(translucent)dc.Pop();
+            for (int i=0;i<count;i++)
+            {
+                // A preview-only hover changes the fill, not the glyphs.
+                int state=i==pick ? 2 : 0;
                 var t=lifts[i];
                 if(t!=null)dc.PushTransform(t);
                 var drawing=wedges[i,state]??(wedges[i,state]=DrawWedge(i,state));
@@ -371,8 +469,6 @@ namespace CommandRing
             using(var dc=group.Open())
             {
                 bool active=state==2, enabled=Enabled(i), compact=count>RingConfig.DefaultActiveSlots;
-                dc.DrawGeometry(active ? theme.RingPick : state==1 ? theme.RingHover : theme.RingSector,
-                    active ? focusLine : null,Sectors[count][i]);
                 var mark=Polar(SectorAngle(i,count),109);
                 var color=active ? theme.RingOnPick : enabled ? theme.Text : theme.RingDisabled;
                 var icon=active ? theme.RingOnPick : enabled ? theme.RingDim : theme.RingDisabled;
@@ -381,7 +477,7 @@ namespace CommandRing
                 if(compact && slots[i].Kind=="off" && label=="Сектор "+(i+1))
                     label=(i+1).ToString(CultureInfo.InvariantCulture);
                 DrawText(dc,label,mark.X,mark.Y+(compact ? 12 : 15),
-                    compact ? (active ? 10.5 : 10) : (active ? 11.6 : 11.1),color,CompactLabelWidths[count][i],true);
+                    compact ? (active ? 10.5 : 10) : (active ? 11.6 : 11.1),color,layout.Widths[i],true);
             }
             group.Freeze();
             return group;
@@ -456,7 +552,7 @@ namespace CommandRing
         {
             base.OnMouseMove(e);
             keyboard=false;
-            int hit=Hit(e.GetPosition(this),count);
+            int hit=HitAt(e.GetPosition(this));
             if (hit!=hover) { hover=hit; InvalidateVisual(); }
             Cursor=(settingsPreview ? hit>=0 : Enabled(hit) || hit==-2) ? Cursors.Hand : Cursors.Arrow;
         }
@@ -480,13 +576,13 @@ namespace CommandRing
 
         void PressAt(Point point)
         {
-            press=Hit(point,count); armed=true;
+            press=HitAt(point); armed=true;
             if(settingsPreview && press>=0) Focus();
         }
 
         void ReleaseAt(Point point)
         {
-            int hit=Hit(point,count);
+            int hit=HitAt(point);
             bool click=armed && press==hit; armed=false;
             if (!click) return;
             if (settingsPreview) PreviewSelect(hit);
@@ -500,11 +596,13 @@ namespace CommandRing
         internal void TestRelease(Point point) => ReleaseAt(point);
         internal DrawingGroup TestPaintAt(Point point)
         {
-            hover=Hit(point,count);
+            hover=HitAt(point);
             var view=new DrawingGroup();
             using(var dc=view.Open())OnRender(dc);
             return view;
         }
+        internal double TestRound=>layout.Round;
+        internal StreamGeometry TestShape(int i)=>layout.Shapes[i];
         internal Drawing TestArtwork(int index,int state)=>wedges[index,state];
         internal double TestLift(int index)=>lifts[index]?.ScaleX ?? 1;
         internal double TestLiftRest(int index)=>lifts[index]==null ? 1 :
