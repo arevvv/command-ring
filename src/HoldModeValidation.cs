@@ -1,4 +1,4 @@
-﻿#if VALIDATE
+#if VALIDATE
 using System;
 using System.IO;
 using System.Threading.Tasks;
@@ -111,6 +111,30 @@ namespace CommandRing
                     Fixture("center cancels",c,slots,0);
                     Fixture("outside cancels",new PixelPoint(frame.Right+10,c.Y),slots,0);
                     Fixture("disabled wedge cancels",top,new[]{new Slot("Off","off",""),slots[1],slots[2]},0);
+                    var ownerWindow=(IntPtr)101;var popupWindow=(IntPtr)102;
+                    Check(RingWindow.HoldFocusPermitted(1,ownerWindow,popupWindow,ownerWindow,false,false),"mouse hold does not require foreground activation");
+                    Check(!RingWindow.HoldFocusPermitted(1,ownerWindow,popupWindow,popupWindow,true,false),"mouse hold rejects unexpected popup focus");
+                    Check(!RingWindow.HoldFocusPermitted(1,ownerWindow,popupWindow,(IntPtr)103,false,false),"mouse hold rejects changed application");
+                    Check(!RingWindow.HoldFocusPermitted(1,ownerWindow,popupWindow,ownerWindow,false,true),"mouse hold cancels Escape");
+                    Check(RingWindow.HoldFocusPermitted(-1,ownerWindow,popupWindow,popupWindow,true,false) && !RingWindow.HoldFocusPermitted(-1,ownerWindow,popupWindow,ownerWindow,false,false),"keyboard hold retains strict focus check");
+                    var foreground=Native.GetForegroundWindow();
+                    if(foreground!=IntPtr.Zero && !Native.EscapeDown())
+                    {
+                        int fired=0;var mouseWindow=new RingWindow(slots,c,true,null,101,null,foreground);
+                        mouseWindow.Picked=(_,i)=>fired++;
+                        mouseWindow.Display();
+                        Check(mouseWindow.IsVisible && !mouseWindow.IsActive && Native.GetForegroundWindow()==foreground,"actual mouse popup stays visible without stealing focus");
+                        await Task.Delay(180);
+                        if(Native.GetForegroundWindow()==foreground && !Native.EscapeDown())
+                        {
+                            Check(mouseWindow.IsVisible,"mouse popup survives opening animation with original foreground");
+                            Check(Native.GetWindowRect(mouseWindow.Handle,out var mouseBounds),"mouse popup bounds available");
+                            var hit=new PixelPoint(mouseBounds.Left+mouseBounds.Width/2,mouseBounds.Top+(int)Math.Round(mouseBounds.Height*.20));
+                            mouseWindow.ReleaseGesture(hit);mouseWindow.ReleaseGesture(hit);
+                            Check(fired==1 && !mouseWindow.IsVisible,"mouse popup release dispatches exactly once without focus change");
+                        }
+                        else mouseWindow.Dismiss();
+                    }
                     int actual=0;
                     var w=new RingWindow(slots,c,true,null,-100);
                     w.Picked=(window,index)=>actual++;w.Display();

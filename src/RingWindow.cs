@@ -6,6 +6,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Controls;
+using System.Windows.Threading;
 
 namespace CommandRing
 {
@@ -15,16 +16,20 @@ namespace CommandRing
         readonly RingSurface surface;
         readonly PixelPoint pointer;
         readonly long gestureToken;
+        readonly IntPtr mouseOwner;
+        DispatcherTimer mouseHoldGuard;
         readonly int visibleCount,windowSide;
         bool finished;
         internal Action<RingWindow, int> Picked;
         internal Action<uint> HoldKeyUp;
         internal IntPtr Handle => new WindowInteropHelper(this).Handle;
 
-        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0,RingAppearance appearance=null)
+        internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0,RingAppearance appearance=null,IntPtr mouseOwner=default)
         {
             this.pointer = pointer;
             this.gestureToken=gestureToken;visibleCount=slots.Length;
+            this.mouseOwner=mouseOwner;
+            ShowActivated=gestureToken<=0;
             Title = "Кольцо команд";
             windowSide=(int)Math.Round(Side*(appearance!=null && appearance.IsValid ? appearance.SizePercent : 100)/100d);
             Width = Height = windowSide;
@@ -46,9 +51,10 @@ namespace CommandRing
             Loaded += (_, __) =>
             {
                 Native.Place(Handle, pointer, windowSide);
-                surface.Focus();
+                if(gestureToken<=0)surface.Focus();
             };
             Deactivated += (_, __) => Dismiss();
+            Closed += (_,__) => { mouseHoldGuard?.Stop(); mouseHoldGuard=null; };
             PreviewKeyDown += (_, e) =>
             {
                 if (e.Key == Key.Escape) { e.Handled = true; Dismiss(); }
@@ -72,7 +78,7 @@ namespace CommandRing
         internal void ReleaseGesture(PixelPoint release)
         {
             if(finished || gestureToken==0)return;
-            if(!IsActive || Native.GetForegroundWindow()!=Handle || !Native.GetWindowRect(Handle,out var bounds))
+            if(!HoldContextValid() || !Native.GetWindowRect(Handle,out var bounds))
             {Dismiss();return;}
             FinishRelease(release,bounds);
         }
@@ -107,9 +113,29 @@ namespace CommandRing
             Native.Place(Handle, pointer, windowSide);
             surface.BeginOpening(SystemParameters.ClientAreaAnimation);
             Show();
-            Activate();
-            surface.Focus();
+            if(gestureToken>0)
+            {
+                // A background low-level mouse callback does not own Windows' foreground permission.
+                // Keep the source window in focus and guard the hold only while the popup exists.
+                if(!HoldContextValid()){Dismiss();return;}
+                mouseHoldGuard=new DispatcherTimer(DispatcherPriority.Input,Dispatcher){Interval=TimeSpan.FromMilliseconds(16)};
+                mouseHoldGuard.Tick+=(_,__)=>{if(!HoldContextValid())Dismiss();};
+                mouseHoldGuard.Start();
+            }
+            else
+            {
+                Activate();
+                surface.Focus();
+            }
         }
+
+        internal static bool HoldFocusPermitted(long token,IntPtr source,IntPtr popup,IntPtr foreground,bool active,bool escape)
+        {
+            if(escape || foreground==IntPtr.Zero)return false;
+            return token>0 ? source!=IntPtr.Zero && foreground==source : active && popup!=IntPtr.Zero && foreground==popup;
+        }
+
+        internal bool HoldContextValid()=>!finished && HoldFocusPermitted(gestureToken,mouseOwner,Handle,Native.GetForegroundWindow(),IsActive,Native.EscapeDown());
 
         internal void Dismiss()
         {

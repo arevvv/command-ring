@@ -42,6 +42,9 @@ namespace CommandRing
         [DataMember] public int Version = 1;
         [DataMember] public string Hotkey = "Ctrl+Alt+Space";
         [DataMember(EmitDefaultValue=false)] public bool HoldToOpen;
+        // Absent in older configurations: check once at launch, never install without consent.
+        [DataMember(EmitDefaultValue=false)] public bool DisableUpdateCheck;
+        [DataMember(EmitDefaultValue=false)] public bool AutoUpdate;
         [DataMember(EmitDefaultValue=false)] public string GestureHotkey;
         [DataMember(EmitDefaultValue=false)] public string Theme = SettingsTheme.Graphite;
         [DataMember] public Slot[] Slots;

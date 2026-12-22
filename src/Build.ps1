@@ -95,7 +95,7 @@ try {
 
     $flags = @('/nologo','/target:winexe','/platform:x64','/langversion:10','/deterministic','/optimize+','/codepage:65001',
         "/out:$out", "/pathmap:$PSScriptRoot=src,$generated=generated",
-        "/lib:$fx\WPF",'/r:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Runtime.Serialization.dll',
+        "/lib:$fx\WPF",'/r:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll,System.Xaml.dll,System.Drawing.dll,System.Windows.Forms.dll,System.Runtime.Serialization.dll,System.IO.Compression.dll',
         "/win32manifest:$manifestPath","/win32icon:$PSScriptRoot\ring.ico")
     if ($Validate) { $flags += '/define:VALIDATE' }
     $code = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.cs' -File | Sort-Object Name | ForEach-Object FullName)

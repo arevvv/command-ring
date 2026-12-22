@@ -22,8 +22,14 @@ namespace CommandRing
         [STAThread]
         static void Main(string[] args)
         {
+            if(UpdateService.TryHandleHelper(args,out int helperExit))
+            {Environment.ExitCode=helperExit;return;}
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if(args.Length==2 && args[0]=="--qa-update")
+            {Environment.ExitCode=UpdateValidation.Run(args[1]);return;}
+            if(args.Length==2 && args[0]=="--qa-update-settings")
+            {Environment.ExitCode=UpdateSettingsValidation.Run(args[1]);return;}
             if (args.Length == 2 && args[0] == "--qa-hold-mode-settings")
             {
                 Environment.ExitCode = HoldModeSettingsValidation.Run(args[1]);
@@ -113,6 +119,7 @@ namespace CommandRing
                 using (var controller = new TrayController(app))
                 {
                     controller.Start();
+                    UpdateService.MarkReady();
                     app.Run();
                 }
             }
@@ -136,6 +143,15 @@ namespace CommandRing
         ForegroundExclusions exclusions;
         Trigger trigger,gestureTrigger;
         bool busy, disposed, inputSuspended;
+        Forms.ToolStripMenuItem checkUpdates,releasePage;
+        System.Windows.Threading.DispatcherTimer startupCheck,pendingCheck;
+        UpdateRelease latest,balloonRelease;
+        PreparedUpdate staged;
+        bool checking,stagedManually,backupHealthy=true;
+        int consentEpoch;
+        internal static bool CanAutoInstall(RingConfig current,StorageLoad storage,bool goodBackup,bool stopping)=>
+            !stopping && current!=null && current.AutoUpdate && goodBackup && storage==StorageLoad.Primary;
+        bool MayAutoInstall=>CanAutoInstall(config,store.LastLoad,backupHealthy,disposed);
         bool TriggerActive => trigger.IsMouse ? mouse != null && mouse.Active : registeredId != 0 || inputSuspended;
 
         internal TrayController(Application app)
@@ -167,9 +183,19 @@ namespace CommandRing
             trayMenu.Items.Add("Открыть кольцо",null,(_,__)=>Toggle(false));
             trayMenu.Items.Add("Настройки…",null,(_,__)=>ShowSettings());
             trayMenu.Items.Add(new Forms.ToolStripSeparator());
+            checkUpdates=new Forms.ToolStripMenuItem("Проверить обновления",null,(_,__)=>CheckForUpdate(true));
+            releasePage=new Forms.ToolStripMenuItem("Страница обновления",null,(_,__)=>OpenRelease(latest)){Visible=false};
+            trayMenu.Items.Add(checkUpdates);trayMenu.Items.Add(releasePage);trayMenu.Items.Add(new Forms.ToolStripSeparator());
             trayMenu.Items.Add("Выход",null,(_,__)=>mouse.BeforeExit(app.Shutdown));
             tray=new Forms.NotifyIcon {Visible=true,Icon=glyph,ContextMenuStrip=trayMenu};
             tray.DoubleClick+=(_,__)=>Toggle(false);
+            tray.BalloonTipClicked+=(_,__)=>{if(balloonRelease!=null && balloonRelease==latest)OpenRelease(latest);};
+            if(!UpdateService.SkipStartupCheck && !config.DisableUpdateCheck)
+            {
+                startupCheck=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromSeconds(5)};
+                startupCheck.Tick+=(_,__)=>{startupCheck.Stop();if(!disposed&&!config.DisableUpdateCheck)CheckForUpdate(false);};
+                startupCheck.Start();
+            }
             exclusions.Monitor(config.ExcludedPrograms?.Length>0);
             RefreshForeground();
             if(!TriggerActive)
@@ -266,7 +292,7 @@ namespace CommandRing
 
         bool BeginHeldGesture(HoldActivation activation)
         {
-            try {return OpenRing(activation.Target,activation.Origin,activation.Token);}
+            try {return OpenRing(activation.Target,activation.Origin,activation.Token,activation.Foreground);}
             catch(InvalidOperationException)
             {
                 if(ring?.GestureToken==activation.Token)ring.Dismiss();
@@ -282,14 +308,14 @@ namespace CommandRing
             else popup.Dismiss();
         }
 
-        bool OpenRing(Native.Foreground target,PixelPoint pointer,long heldToken)
+        bool OpenRing(Native.Foreground target,PixelPoint pointer,long heldToken,IntPtr heldForeground=default)
         {
             if(ring!=null || busy || disposed || settings!=null) return false;
             if(BlocksForeground() || BlocksTarget(target) || !CanOpenProfile()) return false;
             // Resolve once using the actual target captured before the popup takes focus.
             // Keep the selected commands pinned to that window until the popup closes.
             var visible=config.Profiles?.Length>0 && target.Valid ? config.SlotsFor(exclusions.ProgramAt(target.Handle)) : config.ActiveSlots;
-            var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken,config.EffectiveAppearance);
+            var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken,config.EffectiveAppearance,heldForeground);
             if(heldToken<0)popup.HoldKeyUp=keyboardHold.OnKeyUp;
             popup.Picked=(window,index)=>
             {
@@ -304,7 +330,7 @@ namespace CommandRing
                 else if(heldToken<0)keyboardHold.Closed(heldToken);
             };
             ring=popup; popup.Display();
-            if(heldToken!=0 && (!popup.IsActive || Native.GetForegroundWindow()!=popup.Handle))
+            if(heldToken!=0 && (ring!=popup || !popup.HoldContextValid()))
             {
                 popup.Dismiss();
                 return false;
@@ -406,15 +432,113 @@ namespace CommandRing
             {Native.UnregisterHotKey(sink.Handle,registeredId);registeredId=0;}
             mouse.Configure(parsed,parsedGesture,next.HoldToOpen);
             trigger=parsed;gestureTrigger=parsedGesture;
+            bool canceled=config.AutoUpdate!=next.AutoUpdate || (!config.DisableUpdateCheck && next.DisableUpdateCheck);
+            if(canceled)consentEpoch++;
             config=next;
+            backupHealthy=backupSaved;
+            if(canceled || !MayAutoInstall)DiscardStage();
             exclusions.Monitor(config.ExcludedPrograms?.Length>0);
             RefreshForeground();
             if(!backupSaved)Tell("Настройки сохранены. Не удалось обновить резервную копию.");
             return null;
         }
 
+        [StructLayout(LayoutKind.Sequential)] struct LastInputInfo {internal uint cbSize,tick;}
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInputInfo info);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
+
+        // Only queried while an opted-in update is already prepared. No keyboard or mouse hooks.
+        bool SessionIsIdle()
+        {
+            var info=new LastInputInfo {cbSize=(uint)Marshal.SizeOf(typeof(LastInputInfo))};
+            if(!GetLastInputInfo(ref info) || unchecked((uint)Environment.TickCount-info.tick)<60000)return false;
+            // Do not sample unrelated keys. Avoid interrupting an unusually long physical hold or drag.
+            return !Native.KeyboardBindingDown(trigger) && Native.TriggerModifiers()==0 &&
+                (GetAsyncKeyState(1)&0x8000)==0 && (GetAsyncKeyState(2)&0x8000)==0 &&
+                (GetAsyncKeyState(4)&0x8000)==0 && (GetAsyncKeyState(5)&0x8000)==0 && (GetAsyncKeyState(6)&0x8000)==0;
+        }
+
+        void OpenRelease(UpdateRelease release)
+        {
+            if(disposed || release==null)return;
+            // PageUrl is reconstructed by UpdateService, never an URL supplied by release text.
+            try {using(Process.Start(new ProcessStartInfo(release.PageUrl){UseShellExecute=true})){}}
+            catch(Exception e) when(e is Win32Exception || e is InvalidOperationException)
+            {Tell("Не удалось открыть GitHub в браузере.");}
+        }
+
+        async void CheckForUpdate(bool manual)
+        {
+            if(disposed || checking)return;
+            checking=true;checkUpdates.Enabled=false;
+            try
+            {
+                var release=await UpdateService.CheckAsync();
+                if(disposed || (!manual && config.DisableUpdateCheck))return;
+                if(release==null)
+                {
+                    latest=null;balloonRelease=null;releasePage.Visible=false;DiscardStage();
+                    if(manual)Tell("Установлена актуальная версия.");
+                    return;
+                }
+                bool isNew=latest==null || latest.Version!=release.Version;
+                latest=release;releasePage.Text="Скачать версию "+release.Version+" на GitHub";releasePage.Visible=true;
+                if(isNew)DiscardStage();
+                if(manual || isNew)
+                {
+                    Tell("Доступна версия "+release.Version+". Нажмите, чтобы открыть релиз на GitHub.");
+                    balloonRelease=release;
+                }
+                if(staged!=null || !MayAutoInstall)return;
+                int epoch=consentEpoch;
+                var ready=await UpdateService.PrepareAsync(release);
+                if(!MayAutoInstall || epoch!=consentEpoch || (!manual && config.DisableUpdateCheck))
+                {ready?.Dispose();return;}
+                staged=ready;stagedManually=manual;
+                if(staged!=null)
+                {
+                    if(pendingCheck==null)
+                    {
+                        pendingCheck=new System.Windows.Threading.DispatcherTimer {Interval=TimeSpan.FromSeconds(5)};
+                        pendingCheck.Tick+=(_,__)=>InstallWhenIdle();
+                    }
+                    pendingCheck.Start();
+                }
+            }
+            catch(Exception)
+            {
+                if(manual && !disposed)Tell("Не удалось проверить или загрузить обновление. Текущая версия не изменена.");
+            }
+            finally {checking=false;if(!disposed)checkUpdates.Enabled=true;}
+        }
+
+        void DiscardStage()
+        {
+            pendingCheck?.Stop();
+            var old=staged;staged=null;stagedManually=false;old?.Dispose();
+        }
+
+        void InstallWhenIdle()
+        {
+            if(!MayAutoInstall || staged==null){DiscardStage();return;}
+            if(settings!=null || ring!=null || busy || inputSuspended || BlocksForeground() ||
+                Native.GetForegroundWindow()==IntPtr.Zero || trayMenu.Visible || !SessionIsIdle())return;
+            pendingCheck.Stop();
+            // The helper waits for this process to exit before atomically exchanging the program.
+            // If launch fails or ownership is lost we never close the current usable copy.
+            var ready=staged;staged=null;
+            try
+            {
+                if(ready.TryLaunch())mouse.BeforeExit(app.Shutdown);
+                else if(stagedManually)Tell("Не удалось запустить обновление. Текущая версия не изменена.");
+            }
+            catch (Exception) {if(stagedManually)Tell("Не удалось запустить обновление. Текущая версия не изменена.");}
+            finally {stagedManually=false;ready.Dispose();}
+        }
+
         void Tell(string description)
         {
+            balloonRelease=null;
             if(!disposed && tray!=null)tray.ShowBalloonTip(2200,"Кольцо команд",description,Forms.ToolTipIcon.Info);
         }
 
@@ -443,7 +567,7 @@ namespace CommandRing
 
         public void Dispose()
         {
-            if(disposed)return;disposed=true;
+            if(disposed)return;disposed=true;startupCheck?.Stop();DiscardStage();
             if(tray!=null){tray.Visible=false;tray.Dispose();}
             keyboardHold?.Stop();exclusions?.Dispose();trayMenu?.Dispose();glyph?.Dispose();mouse?.Dispose();
             if(sink!=null)

@@ -27,6 +27,11 @@ namespace CommandRing
         readonly Button gestureCaptureButton,gestureOffButton;
         readonly TextBlock gestureHint,gestureText,excludedHint,activationHint;
         readonly RadioButton pressActivation,holdActivation;
+        readonly CheckBox startupUpdate,automaticUpdate;
+        readonly Border updateCard,profileCard;
+        readonly Grid columns;
+        readonly Button updatesTab;
+        bool showingUpdates;
         string[] excludedPrograms=Array.Empty<string>();
         readonly Button[] themeButtons=new Button[5];
         static readonly string[] ThemeIds={SettingsTheme.Graphite,SettingsTheme.Lilac,SettingsTheme.Cyberpunk,SettingsTheme.Emerald,SettingsTheme.Amber};
@@ -118,12 +123,14 @@ namespace CommandRing
 
             var tabs=new StackPanel {Orientation=Orientation.Horizontal};
             commandsTab=MakeButton("Команды",()=>ShowSettingsTab(false));appearanceTab=MakeButton("Внешний вид",()=>ShowSettingsTab(true));
-            commandsTab.Padding=appearanceTab.Padding=new Thickness(13,5,13,5);
-            commandsTab.MinHeight=appearanceTab.MinHeight=34;
-            appearanceTab.Margin=new Thickness(6,0,0,0);
+            updatesTab=MakeButton("Обновления",()=>ShowSettingsTab(false,true));
+            commandsTab.Padding=appearanceTab.Padding=updatesTab.Padding=new Thickness(13,5,13,5);
+            commandsTab.MinHeight=appearanceTab.MinHeight=updatesTab.MinHeight=34;
+            updatesTab.Margin=appearanceTab.Margin=new Thickness(6,0,0,0);
             AutomationProperties.SetAutomationId(commandsTab,"RingSettingsCommands");
             AutomationProperties.SetAutomationId(appearanceTab,"RingSettingsAppearance");
-            tabs.Children.Add(commandsTab);tabs.Children.Add(appearanceTab);body.Children.Add(tabs);
+            AutomationProperties.SetAutomationId(updatesTab,"RingSettingsUpdates");
+            tabs.Children.Add(commandsTab);tabs.Children.Add(appearanceTab);tabs.Children.Add(updatesTab);body.Children.Add(tabs);
 
             var hotCard=new Grid {Margin=new Thickness(15,13,15,12)};
             for(int i=0;i<6;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
@@ -218,10 +225,10 @@ namespace CommandRing
             profileChoice.ToolTip="Общий набор или команды для выбранного приложения";
             Place(profileRow,profileChoice,1);
             Place(profileRow,MakeButton("Приложения…",EditProfiles),2);
-            var profileCard=Card(profileRow);profileCard.Margin=new Thickness(0,13,0,0);
+            profileCard=Card(profileRow);profileCard.Margin=new Thickness(0,13,0,0);
             body.Children.Add(profileCard);
 
-            var columns=new Grid {Margin=new Thickness(0,13,0,0)};
+            columns=new Grid {Margin=new Thickness(0,13,0,0)};
             columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(0.9,GridUnitType.Star)});
             columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(12)});
             columns.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(1.1,GridUnitType.Star)});
@@ -318,6 +325,16 @@ namespace CommandRing
             commandEditorCard=Card(editor);appearanceEditorCard=BuildAppearanceCard();
             Place(columns,commandEditorCard,2);Place(columns,appearanceEditorCard,2);
             body.Children.Add(columns);body.Children.Add(shortcutCard);
+
+            var updates=new StackPanel {Margin=new Thickness(15,13,15,12)};
+            updates.Children.Add(Label("Обновления",15,"Text",FontWeights.SemiBold));
+            startupUpdate=UpdateOption("Проверять обновления при запуске","CheckUpdatesAtStartup");
+            automaticUpdate=UpdateOption("Автоматически устанавливать обновления","AutoInstallUpdates");
+            startupUpdate.IsChecked=!config.DisableUpdateCheck;automaticUpdate.IsChecked=config.AutoUpdate;
+            updates.Children.Add(startupUpdate);updates.Children.Add(automaticUpdate);
+            var updateHint=Label("По умолчанию кольцо только уведомляет о новой версии. При включённой автоустановке оно обновится во время простоя, не меняя ваши команды. Проверка вручную доступна из трея.",12,"Muted");
+            updateHint.Margin=new Thickness(0,7,0,0);updates.Children.Add(updateHint);
+            updateCard=Card(updates);updateCard.Margin=new Thickness(0,10,0,0);body.Children.Add(updateCard);
 
             var footer=new Grid {Margin=new Thickness(25,9,25,16)};
             footer.ColumnDefinitions.Add(new ColumnDefinition());
@@ -422,6 +439,13 @@ namespace CommandRing
             RefStyle(button,primary?"RingPrimary":"RingButton");
             button.Click+=(_,__)=>click();
             return button;
+        }
+
+        static CheckBox UpdateOption(string caption,string id)
+        {
+            var cb=new CheckBox {Content=caption,Margin=new Thickness(0,8,0,0),VerticalContentAlignment=VerticalAlignment.Center};
+            Ref(cb,Control.ForegroundProperty,"Text");AutomationProperties.SetAutomationId(cb,id);
+            return cb;
         }
 
         static void Place(Grid grid,UIElement child,int col) {Grid.SetColumn(child,col);grid.Children.Add(child);}
@@ -596,24 +620,26 @@ namespace CommandRing
             if(Math.Abs(previewBox.Width-side)>0.05||double.IsNaN(previewBox.Width))previewBox.Width=previewBox.Height=side;
         }
 
-        void ShowSettingsTab(bool looks)
+        void ShowSettingsTab(bool looks,bool updates=false)
         {
-            bool changed=showingAppearance!=looks;
+            bool changed=showingAppearance!=looks || showingUpdates!=updates;
             if(changed)
             {
                 if(capturing||customArming)FinishCapture(null);
                 if(sectors!=null)ReadEditor();
             }
-            showingAppearance=looks;
-            var commandVisibility=looks?Visibility.Collapsed:Visibility.Visible;
+            showingAppearance=looks;showingUpdates=updates;
+            profileCard.Visibility=columns.Visibility=updates?Visibility.Collapsed:Visibility.Visible;
+            var commandVisibility=(looks || updates)?Visibility.Collapsed:Visibility.Visible;
             commandEditorCard.Visibility=commandVisibility;
             shortcutCard.Visibility=commandVisibility;
+            updateCard.Visibility=updates?Visibility.Visible:Visibility.Collapsed;
             ringCountRow.Visibility=commandVisibility;
             resetCommandsButton.Visibility=commandVisibility;
             appearanceEditorCard.Visibility=looks?Visibility.Visible:Visibility.Collapsed;
             mapTitle.Text=looks?"Предпросмотр":"Секторы";
             mapInfo.Text=looks?"Смотри изменения вживую.":"Выбери сектор. Скрытые команды сохраняются.";
-            MarkSettingsTab(commandsTab,!looks);MarkSettingsTab(appearanceTab,looks);
+            MarkSettingsTab(commandsTab,!looks&&!updates);MarkSettingsTab(appearanceTab,looks);MarkSettingsTab(updatesTab,updates);
             UpdateSectionHints();
             if(changed)settingsScroll.ScrollToTop();
         }
@@ -627,6 +653,7 @@ namespace CommandRing
 
         void UpdateSectionHints()
         {
+            if(showingUpdates){footerHint.Text="Настройки обновлений вступят в силу после сохранения.";return;}
             if(showingAppearance)
             {
                 ringGuide.Text="Предпросмотр вписывается в панель; масштаб кольца меняется пропорционально.";
@@ -1186,6 +1213,7 @@ namespace CommandRing
             SaveProfileDraft();
             var candidate=new RingConfig {Hotkey=binding,HoldToOpen=holdActivation.IsChecked==true,GestureHotkey=gestureBinding,Theme=themeId,
                 ActiveCount=generalCount,Slots=generalSlots,Appearance=appearance.Copy(),
+                DisableUpdateCheck=startupUpdate.IsChecked!=true,AutoUpdate=automaticUpdate.IsChecked==true,
                 ExcludedPrograms=excludedPrograms.ToArray(),Profiles=profiles.Count==0?null:profiles.Select(p=>p.Copy()).ToArray()};
             var message=save(candidate);
             if(message==null) Close(); else ShowError(message);
@@ -1245,6 +1273,11 @@ namespace CommandRing
             SaveProfileDraft();
             ApplyProfilePrograms(programs,editingProfile<0?null:profiles[editingProfile].Program);
         }
+        internal bool TestIsUpdates=>showingUpdates && updateCard.Visibility==Visibility.Visible &&
+            profileCard.Visibility==Visibility.Collapsed && columns.Visibility==Visibility.Collapsed && shortcutCard.Visibility==Visibility.Collapsed;
+        internal void TestUpdatesTab()=>updatesTab.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,updatesTab));
+        internal CheckBox TestStartupUpdate=>startupUpdate;
+        internal CheckBox TestAutomaticUpdate=>automaticUpdate;
         internal void TestSave()=>TrySave();
         internal RadioButton TestActivationChoice(bool hold)=>hold?holdActivation:pressActivation;
         internal string TestActivationHint=>activationHint.Text;
