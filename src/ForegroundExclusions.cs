@@ -67,7 +67,8 @@ namespace CommandRing
             return false;
         }
 
-        internal bool IsExcluded(string[] names) => IsExcluded(names,Native.GetForegroundWindow());
+        internal bool IsExcluded(string[] names) =>
+            names!=null && names.Length!=0 && IsExcluded(names,Native.GetForegroundWindow());
 
         internal bool IsExcluded(string[] names,IntPtr window)
         {

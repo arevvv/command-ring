@@ -199,6 +199,13 @@ namespace CommandRing
         internal bool TestOutsidePress(PixelPoint point) => ObserveOutsidePress(point);
 #endif
 
+        // Keep ordinary clicks on the same zero-allocation path as motion when the popup is closed.
+        // Never skip an owned/excluded release, or a press that may dismiss the popup or cancel a hold.
+        bool NeedsButtonPayload(PointerButton button,bool down) =>
+            (excludedDown & (1u<<(int)button))!=0 || hold.Owns(button) || pair.Owns(button) ||
+            (down && (outside!=null || hold.Pending ||
+                (enabled && (binding.Mouse==button || gestureBinding.Mouse==button))));
+
         IntPtr Hook(int code,IntPtr wp,IntPtr ptr)
         {
             // CallNextHookEx even for unhandled movement/wheel; do not read payload unless a supported button is involved.
@@ -217,11 +224,15 @@ namespace CommandRing
                 case 0x020B:case 0x020C:button=PointerButton.X1;down=message==0x020B;break;
                 default:return CallNextHookEx(handle,code,wp,ptr);
             }
+            // Both thumb buttons use the same message; only the payload identifies which one.
+            bool thumb=message==0x020B || message==0x020C;
+            if(!NeedsButtonPayload(button,down) && !(thumb && NeedsButtonPayload(PointerButton.X2,down)))
+                return CallNextHookEx(handle,code,wp,ptr);
             try
             {
                 var data=Marshal.PtrToStructure<MouseData>(ptr);
                 if((data.Flags&3)!=0) return CallNextHookEx(handle,code,wp,ptr);
-                if(message==0x020B || message==0x020C)
+                if(thumb)
                 {
                     uint x=data.Data>>16;
                     if(x!=1 && x!=2)return CallNextHookEx(handle,code,wp,ptr);
@@ -271,9 +282,10 @@ namespace CommandRing
             if(down && !pair.Owns(button) && ObserveOutsidePress(data.Point))
                 // The click goes to its actual destination, even if it is the trigger button.
                 return false;
+            uint? sampledMods=null;
             if(!pair.Pending && enabled && down && gestureBinding.Mouse==button && startHold!=null)
             {
-                uint mods=readModifiers();
+                uint mods=readModifiers();sampledMods=mods;
                 if(hold.Feed(gestureBinding,button,true,mods,false,enabled,data.Time)==HoldDecision.Arm)
                 {
                     var fg=ForegroundAt();
@@ -287,7 +299,8 @@ namespace CommandRing
             bool wasPending=pair.Pending;
             if(!wasPending && (!binding.IsMouse || binding.Mouse!=button || !enabled || !down))
                 return false;
-            var result=pair.Feed(binding,button,down,readModifiers(),false,enabled);
+            // A consumed down owns its release regardless of current modifier state.
+            var result=pair.Feed(binding,button,down,wasPending?0:(sampledMods ?? readModifiers()),false,enabled);
             if(result==MouseDecision.Pass)return false;
             if(!wasPending && pair.Pending) captured=CaptureForHold();
             if(!pair.Pending)
@@ -332,7 +345,7 @@ namespace CommandRing
         internal bool TestUseDesktop,TestEscape;
         internal IntPtr TestForeground;
         internal bool TestRouteButton(PointerButton button,bool down,uint mods,bool injected,uint time,PixelPoint pointer) =>
-            !injected && HandleButton(button,down,new MouseData {Time=time,Point=pointer},()=>mods);
+            !injected && NeedsButtonPayload(button,down) && HandleButton(button,down,new MouseData {Time=time,Point=pointer},()=>mods);
 #endif
 
         public void Dispose()
