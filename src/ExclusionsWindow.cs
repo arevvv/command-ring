@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -31,6 +31,8 @@ namespace CommandRing
         {
             "ApplicationFrameHost.exe","RuntimeBroker.exe","OpenWith.exe","rundll32.exe","dllhost.exe","CommandRing.exe"
         };
+
+        internal static bool IsProfileProgram(string program)=>Rules.ExecutableName(program,out var name) && !SharedHosts.Contains(name);
 
         internal static ExcludedApplication[] Filter(IEnumerable<ExcludedApplication> source,string query,
             IEnumerable<string> excluded)
@@ -171,14 +173,17 @@ namespace CommandRing
         readonly Func<Task<ExcludedApplication[]>> load;
         ExcludedApplication[] catalog=Array.Empty<ExcludedApplication>();
         bool loading,closed,unavailable;
+        readonly bool profileMode;
+        int Limit=>profileMode?RingConfig.MaxProfiles:RingConfig.MaxExcludedPrograms;
         internal string[] SelectedPrograms=>selectedPrograms.ToArray();
 
-        internal ExclusionsWindow(string themeId,string[] existing,Func<Task<ExcludedApplication[]>> load=null)
+        internal ExclusionsWindow(string themeId,string[] existing,Func<Task<ExcludedApplication[]>> load=null,bool profileMode=false)
         {
+            this.profileMode=profileMode;
             this.load=load??ExclusionCatalog.LoadAsync;
             selectedPrograms=Rules.NormalizeExcludedPrograms(existing).ToList();
             var theme=SettingsTheme.Resolve(themeId);
-            Title="Исключения приложений · Кольцо команд";
+            Title=(profileMode?"Профили приложений":"Исключения приложений")+" · Кольцо команд";
             Width=650;Height=485;MinWidth=550;MinHeight=420;
             WindowStartupLocation=WindowStartupLocation.CenterOwner;ShowInTaskbar=false;
             Resources=SettingsTheme.Make(themeId);Background=theme.Back;Foreground=theme.Text;
@@ -190,8 +195,8 @@ namespace CommandRing
             root.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             root.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             var top=new StackPanel {Margin=new Thickness(0,0,0,12)};
-            top.Children.Add(new TextBlock {Text="Исключения приложений",FontSize=22,FontWeight=FontWeights.SemiBold});
-            top.Children.Add(new TextBlock {Text="Кольцо не открывается, пока выбранное приложение активно.",
+            top.Children.Add(new TextBlock {Text=profileMode?"Профили приложений":"Исключения приложений",FontSize=22,FontWeight=FontWeights.SemiBold});
+            top.Children.Add(new TextBlock {Text=profileMode?"Для каждого приложения можно задать свой набор команд.":"Кольцо не открывается, пока выбранное приложение активно.",
                 Foreground=theme.Muted,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,0)});
             root.Children.Add(top);
 
@@ -214,9 +219,9 @@ namespace CommandRing
 
             var right=new DockPanel();
             Grid.SetColumn(right,2);columns.Children.Add(right);
-            var excludedTitle=new TextBlock {Text="Не открывать кольцо",FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,0,5)};
+            var excludedTitle=new TextBlock {Text=profileMode?"Профили":"Не открывать кольцо",FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,0,0,5)};
             DockPanel.SetDock(excludedTitle,Dock.Top);right.Children.Add(excludedTitle);
-            exclusions=MakeList(theme,"Приложения в исключениях");
+            exclusions=MakeList(theme,profileMode?"Приложения с профилями":"Приложения в исключениях");
             right.Children.Add(exclusions);
 
             var controls=new WrapPanel {Margin=new Thickness(0,8,0,0)};
@@ -301,7 +306,7 @@ namespace CommandRing
             exclusions.ItemsSource=selectedPrograms.Select(p=>catalog.FirstOrDefault(
                 a=>string.Equals(a.Program,p,StringComparison.OrdinalIgnoreCase))??new ExcludedApplication(p,p)).ToArray();
             if(exclusions.Items.Count==0)
-                AutomationProperties.SetHelpText(exclusions,"Список пуст. Кольцо доступно во всех приложениях.");
+                AutomationProperties.SetHelpText(exclusions,profileMode?"Нет профилей. Используется общий набор команд.":"Список пуст. Кольцо доступно во всех приложениях.");
             else
                 AutomationProperties.SetHelpText(exclusions,"Выберите приложение и нажмите «Убрать».");
             if(!loading)status.Text=unavailable?"Не удалось прочитать список. Запустите приложение и обновите список или выберите EXE.":
@@ -312,7 +317,7 @@ namespace CommandRing
 
         void UpdateControls()
         {
-            add.IsEnabled=candidates.SelectedItem is ExcludedApplication && selectedPrograms.Count<RingConfig.MaxExcludedPrograms;
+            add.IsEnabled=candidates.SelectedItem is ExcludedApplication && selectedPrograms.Count<Limit;
             remove.IsEnabled=exclusions.SelectedItem is ExcludedApplication;
         }
 
@@ -325,9 +330,14 @@ namespace CommandRing
         {
             if(!Rules.ExecutableName(program,out var name) ||
                 selectedPrograms.Contains(name,StringComparer.OrdinalIgnoreCase))return false;
-            if(selectedPrograms.Count>=RingConfig.MaxExcludedPrograms)
+            if(profileMode && !ExclusionCatalog.IsProfileProgram(name))
             {
-                status.Text="Можно добавить до "+RingConfig.MaxExcludedPrograms+" приложений.";
+                status.Text="Выберите само приложение, а не общий системный процесс.";
+                return false;
+            }
+            if(selectedPrograms.Count>=Limit)
+            {
+                status.Text="Можно добавить до "+Limit+" приложений.";
                 return false;
             }
             selectedPrograms.Add(name);Refresh();
@@ -348,7 +358,7 @@ namespace CommandRing
         void ChooseFile()
         {
             var picker=new Microsoft.Win32.OpenFileDialog
-            {Title="Выберите программу для исключения",Filter="Программы (*.exe)|*.exe",CheckFileExists=true};
+            {Title=profileMode?"Выберите приложение для профиля":"Выберите программу для исключения",Filter="Программы (*.exe)|*.exe",CheckFileExists=true};
             if(picker.ShowDialog(this)==true)AddProgram(Path.GetFileName(picker.FileName));
         }
 
