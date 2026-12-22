@@ -20,10 +20,13 @@ namespace CommandRing
         const string CustomAction="Своя комбинация…";
         const string ReadyHint="Клавиша, сочетание, боковая кнопка или нажатие колёсика.";
         const string RecordHint="Esc отменит запись. Левая и правая кнопки не назначаются.";
+        const string PressModeHint="Нажми и отпусти. Кольцо останется открытым.";
+        const string HoldModeHint="Держи кнопку. Отпусти над сектором, чтобы выполнить команду. Esc или отпускание в центре или мимо отменит выбор.";
         readonly TextBlock hotkeyText, hotkeyHint, editCue, error, footerHint, selectedTag, editorHint, valueLabel;
         readonly Button captureButton, actionCaptureButton, saveButton, browse;
         readonly Button gestureCaptureButton,gestureOffButton;
-        readonly TextBlock gestureHint,gestureText,excludedHint;
+        readonly TextBlock gestureHint,gestureText,excludedHint,activationHint;
+        readonly RadioButton pressActivation,holdActivation;
         string[] excludedPrograms=Array.Empty<string>();
         readonly Button[] themeButtons=new Button[5];
         static readonly string[] ThemeIds={SettingsTheme.Graphite,SettingsTheme.Lilac,SettingsTheme.Cyberpunk,SettingsTheme.Emerald,SettingsTheme.Amber};
@@ -123,7 +126,7 @@ namespace CommandRing
             tabs.Children.Add(commandsTab);tabs.Children.Add(appearanceTab);body.Children.Add(tabs);
 
             var hotCard=new Grid {Margin=new Thickness(15,13,15,12)};
-            for(int i=0;i<5;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
+            for(int i=0;i<6;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
             hotCard.ColumnDefinitions.Add(new ColumnDefinition());
             hotCard.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
             var hotCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
@@ -141,13 +144,32 @@ namespace CommandRing
             captureButton.Width=216; captureButton.Height=40; captureButton.HorizontalContentAlignment=HorizontalAlignment.Stretch;
             captureButton.ToolTip="Нажмите, чтобы записать новую кнопку или комбинацию";
             Place(hotCard,captureButton,1);
+            var modeCopy=new StackPanel {Margin=new Thickness(0,9,12,0),VerticalAlignment=VerticalAlignment.Center};
+            var modeLabel=Label("Режим вызова",12,"Text",FontWeights.SemiBold);modeCopy.Children.Add(modeLabel);
+            activationHint=Label(PressModeHint,12,"Muted");activationHint.Margin=new Thickness(0,3,0,0);
+            AutomationProperties.SetLiveSetting(activationHint,AutomationLiveSetting.Polite);
+            modeCopy.Children.Add(activationHint);Grid.SetRow(modeCopy,1);hotCard.Children.Add(modeCopy);
+
+            var modePicker=new Grid {Width=216,Margin=new Thickness(0,9,0,0),VerticalAlignment=VerticalAlignment.Center};
+            modePicker.ColumnDefinitions.Add(new ColumnDefinition {Width=new GridLength(96)});
+            modePicker.ColumnDefinitions.Add(new ColumnDefinition());
+            AutomationProperties.SetLabeledBy(modePicker,modeLabel);
+            AutomationProperties.SetAutomationId(modePicker,"RingActivationMode");
+            pressActivation=MakeActivationChoice("По нажатию","RingActivationPress",PressModeHint);
+            holdActivation=MakeActivationChoice("Пока удерживаю","RingActivationHold",HoldModeHint);
+            holdActivation.Margin=new Thickness(5,0,0,0);
+            modePicker.Children.Add(pressActivation);Place(modePicker,holdActivation,1);
+            pressActivation.Checked+=(_,__)=>ActivationModeChanged(false);
+            holdActivation.Checked+=(_,__)=>ActivationModeChanged(true);
+            Grid.SetRow(modePicker,1);Place(hotCard,modePicker,1);
+
             var rule=new Border {Height=1,Margin=new Thickness(0,9,0,9)};
-            Ref(rule,Border.BackgroundProperty,"Line");Grid.SetColumnSpan(rule,2);Grid.SetRow(rule,1);hotCard.Children.Add(rule);
+            Ref(rule,Border.BackgroundProperty,"Line");Grid.SetColumnSpan(rule,2);Grid.SetRow(rule,2);hotCard.Children.Add(rule);
             var gestureCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
             gestureCopy.Children.Add(Label("Жест удержания",15,"Text",FontWeights.SemiBold));
             gestureHint=Label("",12,"Muted");gestureHint.Margin=new Thickness(0,4,0,0);
             AutomationProperties.SetLiveSetting(gestureHint,AutomationLiveSetting.Polite);
-            gestureCopy.Children.Add(gestureHint);Grid.SetRow(gestureCopy,2);hotCard.Children.Add(gestureCopy);
+            gestureCopy.Children.Add(gestureHint);Grid.SetRow(gestureCopy,3);hotCard.Children.Add(gestureCopy);
 
             var gestureControls=new DockPanel {LastChildFill=true,Width=216,VerticalAlignment=VerticalAlignment.Center};
             gestureOffButton=MakeButton("Отключить",()=>
@@ -165,20 +187,20 @@ namespace CommandRing
             gestureCaptureButton.Height=36;
             gestureCaptureButton.ToolTip="Mouse4, Mouse5 или колёсико. Можно добавить Ctrl, Alt или Shift.";
             gestureControls.Children.Add(gestureCaptureButton);
-            Grid.SetRow(gestureControls,2);Place(hotCard,gestureControls,1);
+            Grid.SetRow(gestureControls,3);Place(hotCard,gestureControls,1);
 
             var exclusionRule=new Border {Height=1,Margin=new Thickness(0,9,0,9)};
             Ref(exclusionRule,Border.BackgroundProperty,"Line");
-            Grid.SetColumnSpan(exclusionRule,2);Grid.SetRow(exclusionRule,3);hotCard.Children.Add(exclusionRule);
+            Grid.SetColumnSpan(exclusionRule,2);Grid.SetRow(exclusionRule,4);hotCard.Children.Add(exclusionRule);
             var exclusionCopy=new StackPanel {Margin=new Thickness(0,0,12,0),VerticalAlignment=VerticalAlignment.Center};
             exclusionCopy.Children.Add(Label("Исключения приложений",15,"Text",FontWeights.SemiBold));
             excludedHint=Label("",12,"Muted");excludedHint.Margin=new Thickness(0,4,0,0);
             AutomationProperties.SetLiveSetting(excludedHint,AutomationLiveSetting.Polite);
-            exclusionCopy.Children.Add(excludedHint);Grid.SetRow(exclusionCopy,4);hotCard.Children.Add(exclusionCopy);
+            exclusionCopy.Children.Add(excludedHint);Grid.SetRow(exclusionCopy,5);hotCard.Children.Add(exclusionCopy);
             var editExclusions=MakeButton("Настроить…",EditExclusions);
             editExclusions.Width=216;editExclusions.Height=36;
             AutomationProperties.SetName(editExclusions,"Настроить исключения приложений");
-            Grid.SetRow(editExclusions,4);Place(hotCard,editExclusions,1);
+            Grid.SetRow(editExclusions,5);Place(hotCard,editExclusions,1);
 
             shortcutCard=Card(hotCard);shortcutCard.Margin=new Thickness(0,13,0,0);
 
@@ -404,6 +426,49 @@ namespace CommandRing
 
         static void Place(Grid grid,UIElement child,int col) {Grid.SetColumn(child,col);grid.Children.Add(child);}
 
+        static RadioButton MakeActivationChoice(string caption,string id,string hint)
+        {
+            var choice=new RadioButton {Content=caption,MinHeight=36,Padding=new Thickness(4,4,4,4),
+                FontSize=12,FontWeight=FontWeights.SemiBold,
+                HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center,
+                Template=ActivationChoiceTemplate.Value,ToolTip=hint};
+            AutomationProperties.SetAutomationId(choice,id);
+            AutomationProperties.SetHelpText(choice,hint);
+            Ref(choice,ForegroundProperty,"Text");
+            return choice;
+        }
+
+        static readonly Lazy<ControlTemplate> ActivationChoiceTemplate=new Lazy<ControlTemplate>(()=>
+            (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+                @"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                  xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type RadioButton}'>
+                  <Border x:Name='surface' Background='{DynamicResource CrButton}' BorderBrush='{DynamicResource CrLine}'
+                          BorderThickness='1' CornerRadius='7' Padding='{TemplateBinding Padding}'>
+                    <ContentPresenter x:Name='caption' HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'
+                          VerticalAlignment='{TemplateBinding VerticalContentAlignment}'/>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property='IsMouseOver' Value='True'>
+                      <Setter TargetName='surface' Property='BorderBrush' Value='{DynamicResource HoverBorder}'/>
+                    </Trigger>
+                    <Trigger Property='IsChecked' Value='True'>
+                      <Setter TargetName='surface' Property='Background' Value='{DynamicResource CrActive}'/>
+                      <Setter TargetName='surface' Property='BorderBrush' Value='{DynamicResource CrAccent}'/>
+                      <Setter TargetName='caption' Property='TextBlock.Foreground' Value='{DynamicResource CrAccent}'/>
+                    </Trigger>
+                    <Trigger Property='IsKeyboardFocused' Value='True'>
+                      <Setter TargetName='surface' Property='BorderThickness' Value='2'/>
+                      <Setter TargetName='surface' Property='BorderBrush' Value='{DynamicResource CrAccent}'/>
+                    </Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>"));
+
+        void ActivationModeChanged(bool hold)
+        {
+            if(capturing || customArming)FinishCapture(null);
+            activationHint.Text=hold?HoldModeHint:PressModeHint;
+        }
+
         Border BuildAppearanceCard()
         {
             var pane=new StackPanel {Margin=new Thickness(17,14,17,13)};
@@ -602,6 +667,7 @@ namespace CommandRing
         {
             if(capturing || customArming) FinishCapture(null);
             binding=config.Hotkey;gestureBinding=config.GestureHotkey;
+            (config.HoldToOpen?holdActivation:pressActivation).IsChecked=true;
             excludedPrograms=Rules.NormalizeExcludedPrograms(config.ExcludedPrograms);
             UpdateExclusions();
             generalSlots=config.Slots;
@@ -882,8 +948,8 @@ namespace CommandRing
             bool bound=!string.IsNullOrEmpty(gestureBinding);
             gestureText.Text=gestureRecording?"Нажмите кнопку…":bound?gestureBinding:"Назначить";
             gestureHint.Text=gestureRecording?"Нажмите Mouse4, Mouse5 или колёсико. Esc отменит запись.":
-                bound?"Удержите, наведите на сектор и отпустите. Обычный клик этой кнопки заменяется.":
-                "Выключен. Можно назначить боковую кнопку, не меняя обычный вызов.";
+                bound?"Отдельная кнопка мыши. Наведи на сектор и отпусти. Её обычный клик заменяется.":
+                "Выключен. Можно назначить отдельную кнопку мыши, не меняя режим вызова.";
             Ref(gestureText,TextBlock.ForegroundProperty,gestureRecording?"Accent":"Text");
             Ref(gestureHint,TextBlock.ForegroundProperty,gestureRecording?"Accent":"Muted");
             Ref(gestureCaptureButton,BackgroundProperty,gestureRecording?"Active":"Button");
@@ -1066,7 +1132,7 @@ namespace CommandRing
                 if(!Trigger.TryFromMouse(mods,mouse,out var gesture))
                 {gestureHint.Text="Выберите боковую кнопку или колёсико.";return false;}
                 if(SameMouse(binding,gesture))
-                {gestureHint.Text="Это уже обычный вызов. Для жеста выберите другое сочетание.";return false;}
+                {gestureHint.Text="Это уже кнопка вызова. Для жеста выбери другое сочетание.";return false;}
                 FinishCapture(gesture.Display);
                 return true;
             }
@@ -1118,7 +1184,7 @@ namespace CommandRing
                 MessageBox.Show(this,"Жест заменит обычное нажатие колёсика, даже короткое. Прокрутка не изменится. Назначить всё равно?",
                     "Жест на колёсике",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
             SaveProfileDraft();
-            var candidate=new RingConfig {Hotkey=binding,GestureHotkey=gestureBinding,Theme=themeId,
+            var candidate=new RingConfig {Hotkey=binding,HoldToOpen=holdActivation.IsChecked==true,GestureHotkey=gestureBinding,Theme=themeId,
                 ActiveCount=generalCount,Slots=generalSlots,Appearance=appearance.Copy(),
                 ExcludedPrograms=excludedPrograms.ToArray(),Profiles=profiles.Count==0?null:profiles.Select(p=>p.Copy()).ToArray()};
             var message=save(candidate);
@@ -1180,6 +1246,9 @@ namespace CommandRing
             ApplyProfilePrograms(programs,editingProfile<0?null:profiles[editingProfile].Program);
         }
         internal void TestSave()=>TrySave();
+        internal RadioButton TestActivationChoice(bool hold)=>hold?holdActivation:pressActivation;
+        internal string TestActivationHint=>activationHint.Text;
+        internal void TestResetCommands()=>resetCommandsButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,resetCommandsButton));
         internal void TestAppearanceTab(bool value)=>(value?appearanceTab:commandsTab).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,value?appearanceTab:commandsTab));
         internal bool TestIsAppearance=>showingAppearance&&appearanceEditorCard.Visibility==Visibility.Visible;
         internal RingSurface TestSharedPreview=>ring;

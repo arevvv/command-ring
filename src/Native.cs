@@ -170,9 +170,13 @@ namespace CommandRing
 
         static bool Down(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
         internal static bool EscapeDown()=>Down(0x1B);
+        internal static PixelPoint? ReleasePointer()=>GetCursorPos(out var p)?p:(PixelPoint?)null;
+        internal static bool KeyboardBindingDown(Trigger t) =>
+            !t.IsMouse && t.Key!=0 && Down((int)t.Key) &&
+            ((t.Mods&1)==0 || Down(0x12)) && ((t.Mods&2)==0 || Down(0x11)) && ((t.Mods&4)==0 || Down(0x10));
         internal static uint TriggerModifiers() =>
             (Down(0x12)?1u:0u)|(Down(0x11)?2u:0u)|(Down(0x10)?4u:0u)|((Down(0x5B)||Down(0x5C))?8u:0u);
-        static bool UserInputHeld(ActionShortcut chord) => TriggerModifiers()!=0 || Down((int)chord.Key) ||
+        static bool UserInputHeld(ActionShortcut chord,uint releaseKey) => (releaseKey!=0 && Down((int)releaseKey)) || TriggerModifiers()!=0 || Down((int)chord.Key) ||
             Down(0x01) || Down(0x02) || Down(0x04) || Down(0x05) || Down(0x06) ||
             Down(0x0D) || Down(0x20); // Mouse click and keyboard selection should finish before replay.
 
@@ -213,8 +217,8 @@ namespace CommandRing
             return releases;
         }
 
-        internal static Task<bool> SendShortcut(Foreground target,ActionShortcut chord,Trigger trigger,Func<bool> stillAllowed=null) =>
-            SendShortcutCore(target,chord,trigger,stillAllowed,IntPtr.Zero);
+        internal static Task<bool> SendShortcut(Foreground target,ActionShortcut chord,Trigger trigger,Func<bool> stillAllowed=null,bool waitForTriggerUp=false) =>
+            SendShortcutCore(target,chord,trigger,stillAllowed,IntPtr.Zero,waitForTriggerUp?trigger.Key:0);
 
 #if VALIDATE
         internal static Task<bool> SendShortcutToFixture(Foreground target,ActionShortcut chord,Func<bool> ownsFocus) =>
@@ -222,23 +226,23 @@ namespace CommandRing
             SendShortcutCore(target,chord,default,ownsFocus,target.Handle):Task.FromResult(false);
 #endif
 
-        static async Task<bool> SendShortcutCore(Foreground target,ActionShortcut chord,Trigger trigger,Func<bool> stillAllowed,IntPtr fixture)
+        static async Task<bool> SendShortcutCore(Foreground target,ActionShortcut chord,Trigger trigger,Func<bool> stillAllowed,IntPtr fixture,uint releaseKey=0)
         {
             bool TargetReady()=>(target.ProcessId!=CurrentProcessId || target.Handle==fixture) &&
                 target.Valid && GetForegroundWindow()==target.Handle &&
                 (stillAllowed==null || stillAllowed());
             if(!chord.IsValid || chord.Conflicts(trigger) || !TargetReady())return false;
             // Do not steal focus or release physical keys. Wait briefly for the selecting gesture to finish.
-            for(int i=0;i<10 && UserInputHeld(chord);i++)
+            for(int i=0;i<10 && UserInputHeld(chord,releaseKey);i++)
             {
                 if(!TargetReady())return false;
                 await Task.Delay(25);
             }
-            if(!TargetReady() || UserInputHeld(chord))return false;
+            if(!TargetReady() || UserInputHeld(chord,releaseKey))return false;
             int size=Marshal.SizeOf(typeof(Input));
             if(size!=(IntPtr.Size==8?40:28))return false;
             var events=BuildShortcutInput(chord);
-            if(!TargetReady() || UserInputHeld(chord))return false;
+            if(!TargetReady() || UserInputHeld(chord,releaseKey))return false;
             uint sent=SendInput((uint)events.Length,events,size);
             if(sent==(uint)events.Length)return true;
             if(sent>0)

@@ -40,7 +40,7 @@ namespace CommandRing
         Action outside;
         PixelRect ringRect;
         Native.Foreground captured;
-        bool enabled=true, disposed;
+        bool enabled=true, disposed,holdPrimary;
         long generation;
         uint excludedDown;
         internal bool Active => handle!=IntPtr.Zero;
@@ -60,10 +60,10 @@ namespace CommandRing
             return Active;
         }
 
-        internal void Configure(Trigger value,Trigger holdBinding=default)
+        internal void Configure(Trigger value,Trigger holdBinding=default,bool holdToOpen=false)
         {
             generation++;pair.Abandon();AbandonCurrentHold();
-            binding=value.IsMouse?value:default;
+            binding=value.IsMouse?value:default;holdPrimary=holdToOpen;
             gestureBinding=holdBinding.IsMouse?holdBinding:default;
             Trim();
         }
@@ -113,12 +113,26 @@ namespace CommandRing
             exit();
         }
 
-        void QueueHoldArm(HoldActivation activation)
+        void QueueHoldArm(HoldActivation activation,bool immediate)
         {
             dispatcher.BeginInvoke(new Action(()=>
             {
                 if(disposed || !enabled || !hold.CanShow(activation.Token) || Excluded())return;
                 StopHoldTimer(holdTimerToken);
+                void Show()
+                {
+                    if(startHold==null || !startHold(activation) || !hold.MarkShown(activation.Token))
+                    {
+                        hold.Cancel(activation.Token);
+                        endHold?.Invoke(activation.Token,default,false);
+                    }
+                }
+                if(immediate)
+                {
+                    if(EscapeDuringHold() || ForegroundAt()!=activation.Foreground){hold.Cancel(activation.Token);return;}
+                    Show();
+                    return;
+                }
                 uint began=unchecked((uint)Environment.TickCount);
                 var timer=new DispatcherTimer(DispatcherPriority.Input,dispatcher){Interval=TimeSpan.FromMilliseconds(20)};
                 holdTimer=timer;holdTimerToken=activation.Token;
@@ -133,11 +147,7 @@ namespace CommandRing
                     }
                     if(MouseHoldGesture.Age(began,unchecked((uint)Environment.TickCount))<MouseHoldGesture.HoldMilliseconds)return;
                     StopHoldTimer(activation.Token);
-                    if(startHold==null || !startHold(activation) || !hold.MarkShown(activation.Token))
-                    {
-                        hold.Cancel(activation.Token);
-                        endHold?.Invoke(activation.Token,default,false);
-                    }
+                    Show();
                 };
                 timer.Start();
             }),DispatcherPriority.Input);
@@ -283,19 +293,22 @@ namespace CommandRing
                 // The click goes to its actual destination, even if it is the trigger button.
                 return false;
             uint? sampledMods=null;
-            if(!pair.Pending && enabled && down && gestureBinding.Mouse==button && startHold!=null)
+            if(!pair.Pending && enabled && down && startHold!=null && (gestureBinding.Mouse==button || (holdPrimary && binding.Mouse==button)))
             {
                 uint mods=readModifiers();sampledMods=mods;
-                if(hold.Feed(gestureBinding,button,true,mods,false,enabled,data.Time)==HoldDecision.Arm)
+                bool immediate=holdPrimary && binding.Mouse==button && binding.Mods==mods;
+                var selected=immediate ? binding : gestureBinding;
+                if(hold.Feed(selected,button,true,mods,false,enabled,data.Time,immediate)==HoldDecision.Arm)
                 {
                     var fg=ForegroundAt();
                     var target=CaptureForHold();
                     if(target.Valid && target.Handle!=fg)target=default;
-                    QueueHoldArm(new HoldActivation(hold.Token,data.Point,fg,target));
+                    QueueHoldArm(new HoldActivation(hold.Token,data.Point,fg,target),immediate);
                     return true;
                 }
             }
 
+            if(holdPrimary && !pair.Pending)return false; // A non-matching hold never falls back to a normal toggle.
             bool wasPending=pair.Pending;
             if(!wasPending && (!binding.IsMouse || binding.Mouse!=button || !enabled || !down))
                 return false;

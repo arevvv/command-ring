@@ -24,6 +24,16 @@ namespace CommandRing
         {
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa-hold-mode-settings")
+            {
+                Environment.ExitCode = HoldModeSettingsValidation.Run(args[1]);
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--qa-hold-storage")
+            {
+                Environment.ExitCode = HoldModeStorageValidation.Run(args[1]);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--qa-appearance-render")
             {
                 Environment.ExitCode = AppearanceRenderValidation.Run(args[1]);
@@ -42,6 +52,11 @@ namespace CommandRing
             if (args.Length == 2 && args[0] == "--qa-motion")
             {
                 Environment.ExitCode = MotionValidation.Run(args[1]);
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--qa-hold-mode")
+            {
+                Environment.ExitCode=HoldModeValidation.Run(args[1]);
                 return;
             }
             if (args.Length == 2 && args[0] == "--qa-profiles")
@@ -117,6 +132,7 @@ namespace CommandRing
         SettingsWindow settings;
         int registeredId, nextRegistration;
         MouseInput mouse;
+        KeyboardHold keyboardHold;
         ForegroundExclusions exclusions;
         Trigger trigger,gestureTrigger;
         bool busy, disposed, inputSuspended;
@@ -135,13 +151,17 @@ namespace CommandRing
             sink.AddHook(Messages);
             exclusions=new ForegroundExclusions(app.Dispatcher,RefreshForeground);
             mouse=new MouseInput(app.Dispatcher,Toggle,BeginHeldGesture,EndHeldGesture,BlocksForeground);
+            keyboardHold=new KeyboardHold(app.Dispatcher,Native.KeyboardBindingDown,
+                ()=>ring!=null && ring.GestureToken<0 && ring.IsActive && Native.GetForegroundWindow()==ring.Handle &&
+                    !disposed && !busy && settings==null && !Native.EscapeDown() && !BlocksForeground(),
+                Native.ReleasePointer,EndHeldGesture);
             if(Trigger.Parse(config.Hotkey,out trigger))
             {
                 config.Hotkey=trigger.Display;
             }
             if(Trigger.Parse(config.GestureHotkey,out gestureTrigger) && gestureTrigger.IsMouse)
                 config.GestureHotkey=gestureTrigger.Display;
-            if((trigger.IsMouse || gestureTrigger.IsMouse) && mouse.Ensure())mouse.Configure(trigger,gestureTrigger);
+            if((trigger.IsMouse || gestureTrigger.IsMouse) && mouse.Ensure())mouse.Configure(trigger,gestureTrigger,config.HoldToOpen);
             glyph=CreateGlyph();
             trayMenu=new Forms.ContextMenuStrip();
             trayMenu.Items.Add("Открыть кольцо",null,(_,__)=>Toggle(false));
@@ -218,6 +238,18 @@ namespace CommandRing
                 // Foreground notifications are asynchronous; do not open even during a focus transition.
                 if(BlocksForeground()) { RefreshForeground(); return IntPtr.Zero; }
                 if(settings!=null) settings.AcceptRegisteredTrigger(trigger.Display);
+                else if(config.HoldToOpen)
+                {
+                    if(ring==null && !disposed && !busy && !trigger.IsMouse && !Native.EscapeDown())
+                    {
+                        var fg=Native.GetForegroundWindow();
+                        var target=Native.CaptureForeground();
+                        var origin=Native.ReleasePointer();
+                        if(fg!=IntPtr.Zero && (!target.Valid || target.Handle==fg) && origin.HasValue)
+                            keyboardHold.Begin(trigger,token=>fg==Native.GetForegroundWindow() &&
+                                BeginHeldGesture(new HoldActivation(token,origin.Value,fg,target)));
+                    }
+                }
                 else Toggle(true);
             }
             return IntPtr.Zero;
@@ -258,6 +290,7 @@ namespace CommandRing
             // Keep the selected commands pinned to that window until the popup closes.
             var visible=config.Profiles?.Length>0 && target.Valid ? config.SlotsFor(exclusions.ProgramAt(target.Handle)) : config.ActiveSlots;
             var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken,config.EffectiveAppearance);
+            if(heldToken<0)popup.HoldKeyUp=keyboardHold.OnKeyUp;
             popup.Picked=(window,index)=>
             {
                 if(index>=0 && index<visible.Length)Dispatch(window,visible[index],target);
@@ -267,7 +300,8 @@ namespace CommandRing
                 if(ring!=popup)return;
                 ring=null;
                 mouse.StopOutside();
-                if(heldToken!=0)mouse.CancelGesture(heldToken);
+                if(heldToken>0)mouse.CancelGesture(heldToken);
+                else if(heldToken<0)keyboardHold.Closed(heldToken);
             };
             ring=popup; popup.Display();
             if(heldToken!=0 && (!popup.IsActive || Native.GetForegroundWindow()!=popup.Handle))
@@ -293,7 +327,7 @@ namespace CommandRing
                         if(!ActionShortcut.Parse(slot.Value,out var shortcut) || shortcut.Conflicts(trigger)) return;
                         Native.RestoreFromRing(menu.Handle,target);
                         await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Input);
-                        if (!disposed && settings==null && !await Native.SendShortcut(target,shortcut,trigger,()=>!disposed && settings==null && !BlocksForeground()))
+                        if (!disposed && settings==null && !await Native.SendShortcut(target,shortcut,trigger,()=>!disposed && settings==null && !BlocksForeground(),menu.GestureToken<0))
                             Tell("Сочетание не отправлено. Вызовите кольцо из нужного окна.");
                         break;
                     case "app":
@@ -360,7 +394,7 @@ namespace CommandRing
             catch(Exception e) when(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException || e is System.Runtime.Serialization.SerializationException)
             {
                 if(candidate!=0) Native.UnregisterHotKey(sink.Handle,candidate);
-                mouse.Configure(trigger,gestureTrigger);
+                mouse.Configure(trigger,gestureTrigger,config.HoldToOpen);
                 return "Windows не сохранила настройки. Прежние команды не изменились.";
             }
             if(candidate!=0)
@@ -370,7 +404,7 @@ namespace CommandRing
             }
             if((parsed.IsMouse || blockedNext) && registeredId!=0)
             {Native.UnregisterHotKey(sink.Handle,registeredId);registeredId=0;}
-            mouse.Configure(parsed,parsedGesture);
+            mouse.Configure(parsed,parsedGesture,next.HoldToOpen);
             trigger=parsed;gestureTrigger=parsedGesture;
             config=next;
             exclusions.Monitor(config.ExcludedPrograms?.Length>0);
@@ -411,7 +445,7 @@ namespace CommandRing
         {
             if(disposed)return;disposed=true;
             if(tray!=null){tray.Visible=false;tray.Dispose();}
-            exclusions?.Dispose();trayMenu?.Dispose();glyph?.Dispose();mouse?.Dispose();
+            keyboardHold?.Stop();exclusions?.Dispose();trayMenu?.Dispose();glyph?.Dispose();mouse?.Dispose();
             if(sink!=null)
             {
                 if(registeredId!=0)Native.UnregisterHotKey(sink.Handle,registeredId);

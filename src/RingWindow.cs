@@ -18,6 +18,7 @@ namespace CommandRing
         readonly int visibleCount,windowSide;
         bool finished;
         internal Action<RingWindow, int> Picked;
+        internal Action<uint> HoldKeyUp;
         internal IntPtr Handle => new WindowInteropHelper(this).Handle;
 
         internal RingWindow(Slot[] slots, PixelPoint pointer, bool keyCommands, SettingsTheme theme = null,long gestureToken=0,RingAppearance appearance=null)
@@ -38,7 +39,7 @@ namespace CommandRing
             surface.SetAppearance(appearance);
             System.Windows.Automation.AutomationProperties.SetName(surface,
                 gestureToken==0?"Кольцо команд. Стрелки и Tab выбирают сектор, Enter выполняет, Esc закрывает.":
-                "Жест кольца. Наведите на сектор и отпустите кнопку мыши. Esc отменяет.");
+                "Наведите на сектор и отпустите кнопку вызова. Esc отменяет.");
             var box = new Viewbox { Child = surface, Stretch = Stretch.Uniform };
             Content = box;
             surface.Pick = Choose;
@@ -55,6 +56,12 @@ namespace CommandRing
             };
             if(gestureToken!=0)
             {
+                if(gestureToken<0)PreviewKeyUp+=(_,e)=>
+                {
+                    var key=e.Key==Key.System?e.SystemKey:e.Key;
+                    e.Handled=true;
+                    HoldKeyUp?.Invoke((uint)KeyInterop.VirtualKeyFromKey(key));
+                };
                 PreviewMouseDown+=(_,e)=>{e.Handled=true;Dismiss();};
                 PreviewMouseUp+=(_,e)=>e.Handled=true;
             }
@@ -67,10 +74,18 @@ namespace CommandRing
             if(finished || gestureToken==0)return;
             if(!IsActive || Native.GetForegroundWindow()!=Handle || !Native.GetWindowRect(Handle,out var bounds))
             {Dismiss();return;}
+            FinishRelease(release,bounds);
+        }
+
+        void FinishRelease(PixelPoint release,PixelRect bounds)
+        {
             int slot=GestureSector(pointer,release,bounds,visibleCount,surface);
             if(slot>=0 && surface.CanExecute(slot))Choose(slot); else Dismiss();
         }
 
+#if VALIDATE
+        internal void TestReleaseInFixture(PixelPoint release,PixelRect bounds)=>FinishRelease(release,bounds);
+#endif
         internal static int GestureSector(PixelPoint origin,PixelPoint release,PixelRect bounds,int count,RingSurface styled=null)
         {
             double side=Math.Min(bounds.Width,bounds.Height);
