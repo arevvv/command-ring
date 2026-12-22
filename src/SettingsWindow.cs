@@ -45,6 +45,18 @@ namespace CommandRing
         readonly Button chooseStartApp;
         readonly StackPanel valueGroup;
         readonly RingSurface ring;
+        readonly ScrollViewer settingsScroll;
+        readonly Grid previewStage;
+        readonly Viewbox previewBox;
+        readonly StackPanel ringCountRow;
+        readonly TextBlock mapTitle,mapInfo;
+        readonly Border commandEditorCard,appearanceEditorCard,shortcutCard;
+        readonly Button commandsTab,appearanceTab,resetCommandsButton;
+        readonly Slider[] appearanceSliders=new Slider[4];
+        readonly TextBlock[] appearanceNumbers=new TextBlock[4];
+        Button resetAppearanceButton;
+        RingAppearance appearance;
+        bool showingAppearance,assigningAppearance;
         readonly string originalBinding,originalGestureBinding;
         readonly Func<RingConfig,string> save;
         SectorDraft[] sectors;
@@ -56,10 +68,10 @@ namespace CommandRing
 
         internal SettingsWindow(RingConfig config,bool hotkeyActive,Func<RingConfig,string> save,bool gestureAvailable=true)
         {
-            this.save=save;
+            this.save=save;appearance=config.EffectiveAppearance;
             originalBinding=config.Hotkey;originalGestureBinding=config.GestureHotkey;
             Title="Кольцо команд · Настройки";
-            Width=860; Height=706; MinWidth=640; MinHeight=520;
+            Width=860; Height=706; MinWidth=512; MinHeight=520;
             WindowStartupLocation=WindowStartupLocation.CenterScreen; FontFamily=new FontFamily("Segoe UI"); FontSize=13;
             UseLayoutRounding=true; SnapsToDevicePixels=true;
             SourceInitialized+=(_,__)=>UpdateNativeTheme();
@@ -98,7 +110,17 @@ namespace CommandRing
             var body=new StackPanel {Margin=new Thickness(25,0,25,2)};
             var scroller=new ScrollViewer {Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,CanContentScroll=false};
+            settingsScroll=scroller;
             Grid.SetRow(scroller,1); root.Children.Add(scroller);
+
+            var tabs=new StackPanel {Orientation=Orientation.Horizontal};
+            commandsTab=MakeButton("Команды",()=>ShowSettingsTab(false));appearanceTab=MakeButton("Внешний вид",()=>ShowSettingsTab(true));
+            commandsTab.Padding=appearanceTab.Padding=new Thickness(13,5,13,5);
+            commandsTab.MinHeight=appearanceTab.MinHeight=34;
+            appearanceTab.Margin=new Thickness(6,0,0,0);
+            AutomationProperties.SetAutomationId(commandsTab,"RingSettingsCommands");
+            AutomationProperties.SetAutomationId(appearanceTab,"RingSettingsAppearance");
+            tabs.Children.Add(commandsTab);tabs.Children.Add(appearanceTab);body.Children.Add(tabs);
 
             var hotCard=new Grid {Margin=new Thickness(15,13,15,12)};
             for(int i=0;i<5;i++)hotCard.RowDefinitions.Add(new RowDefinition {Height=GridLength.Auto});
@@ -158,7 +180,7 @@ namespace CommandRing
             AutomationProperties.SetName(editExclusions,"Настроить исключения приложений");
             Grid.SetRow(editExclusions,4);Place(hotCard,editExclusions,1);
 
-            body.Children.Add(Card(hotCard));
+            shortcutCard=Card(hotCard);shortcutCard.Margin=new Thickness(0,13,0,0);
 
             var profileRow=new Grid {Margin=new Thickness(15,10,15,10)};
             profileRow.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
@@ -185,8 +207,8 @@ namespace CommandRing
             var mapHead=new Grid();
             mapHead.ColumnDefinitions.Add(new ColumnDefinition());
             mapHead.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
-            mapHead.Children.Add(Label("Секторы",16,"Text",FontWeights.SemiBold));
-            var countRow=new StackPanel {Orientation=Orientation.Horizontal};
+            mapTitle=Label("Секторы",16,"Text",FontWeights.SemiBold);mapHead.Children.Add(mapTitle);
+            var countRow=new StackPanel {Orientation=Orientation.Horizontal};ringCountRow=countRow;
             var countLabel=Label("Количество",12,"Muted");countLabel.VerticalAlignment=VerticalAlignment.Center;
             countLabel.Margin=new Thickness(0,0,7,0);countRow.Children.Add(countLabel);
             sectorCount=new ComboBox {ItemsSource=Enumerable.Range(RingConfig.MinActiveSlots,
@@ -195,15 +217,18 @@ namespace CommandRing
             AutomationProperties.SetName(sectorCount,"Количество активных секторов");
             sectorCount.ToolTip="От 3 до 12. Команды скрытых секторов сохраняются.";
             countRow.Children.Add(sectorCount);Place(mapHead,countRow,1);map.Children.Add(mapHead);
-            var mapInfo=Label("Выберите сектор. Скрытые команды сохраняются.",12,"Muted");
+            mapInfo=Label("Выберите сектор. Скрытые команды сохраняются.",12,"Muted");
             mapInfo.Margin=new Thickness(0,3,0,4); map.Children.Add(mapInfo);
             ring=new RingSurface(config.Slots,true,SettingsTheme.Resolve(config.Theme),settingsPreview:true,activeCount:config.ActiveCount)
                 {Width=RingWindow.Side,Height=RingWindow.Side};
             ring.Pick=SelectSector;
             AutomationProperties.SetName(ring,"Выбор сектора кольца. Стрелки или цифры от 1 до 8 выбирают сектор для редактирования.");
-            var view=new Viewbox {Child=ring,Stretch=Stretch.Uniform,MaxWidth=282,Height=282,
-                HorizontalAlignment=HorizontalAlignment.Stretch};
-            map.Children.Add(view);
+            previewStage=new Grid {Height=302,ClipToBounds=true};
+            previewBox=new Viewbox {Child=ring,Stretch=Stretch.Uniform,HorizontalAlignment=HorizontalAlignment.Center,
+                VerticalAlignment=VerticalAlignment.Center};
+            previewStage.Children.Add(previewBox);
+            previewStage.SizeChanged+=(_,__)=>ResizeAppearancePreview();
+            map.Children.Add(previewStage);
             ringGuide=Label("",11,"Quiet");
             ringGuide.TextAlignment=TextAlignment.Center; ringGuide.Margin=new Thickness(0,5,0,0);
             map.Children.Add(ringGuide);
@@ -268,8 +293,9 @@ namespace CommandRing
             var divider=new Border {Height=1,Margin=new Thickness(0,15,0,11)};
             Ref(divider,Border.BackgroundProperty,"Line"); editor.Children.Add(divider);
             editorHint=Label("",12,"Quiet"); editor.Children.Add(editorHint);
-            Place(columns,Card(editor),2);
-            body.Children.Add(columns);
+            commandEditorCard=Card(editor);appearanceEditorCard=BuildAppearanceCard();
+            Place(columns,commandEditorCard,2);Place(columns,appearanceEditorCard,2);
+            body.Children.Add(columns);body.Children.Add(shortcutCard);
 
             var footer=new Grid {Margin=new Thickness(25,9,25,16)};
             footer.ColumnDefinitions.Add(new ColumnDefinition());
@@ -280,13 +306,14 @@ namespace CommandRing
             footerHint=Label("Изменения вступят в силу после сохранения",12,"Quiet");
             footCopy.Children.Add(footerHint); footCopy.Children.Add(error); footer.Children.Add(footCopy);
             var buttons=new StackPanel {Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
-            buttons.Children.Add(MakeButton("По умолчанию",ResetCommands));
+            resetCommandsButton=MakeButton("По умолчанию",ResetCommands);
+            buttons.Children.Add(resetCommandsButton);
             buttons.Children.Add(MakeButton("Отмена",Close));
             saveButton=MakeButton("Сохранить",TrySave,true); buttons.Children.Add(saveButton);
             foreach(Button button in buttons.Children) button.Margin=new Thickness(7,0,0,0);
             Place(footer,buttons,1); Grid.SetRow(footer,2); root.Children.Add(footer);
             Content=root;
-            Set(config);
+            Set(config);ShowSettingsTab(false);RefreshAppearance();
             if(!hotkeyActive) ShowError("Текущая привязка недоступна. Кольцо можно открыть из трея.");
             else if(!gestureAvailable) ShowError("Windows не подключила кнопку жеста. Обычный вызов доступен.");
 
@@ -376,6 +403,178 @@ namespace CommandRing
         }
 
         static void Place(Grid grid,UIElement child,int col) {Grid.SetColumn(child,col);grid.Children.Add(child);}
+
+        Border BuildAppearanceCard()
+        {
+            var pane=new StackPanel {Margin=new Thickness(17,14,17,13)};
+            pane.Children.Add(Label("Внешний вид кольца",16,"Text",FontWeights.SemiBold));
+            var context=Label("Слева виден результат. Изменения общие для всех профилей.",12,"Muted");
+            context.Margin=new Thickness(0,4,0,9);pane.Children.Add(context);
+            pane.Children.Add(AppearanceField(0,"Размер",RingAppearance.MinSize,RingAppearance.MaxSize,appearance.SizePercent,
+                "Размер открытого кольца относительно исходного диаметра 340 DIP."));
+            pane.Children.Add(AppearanceField(1,"Скругление",RingAppearance.MinCorner,RingAppearance.MaxCorner,appearance.CornerRadius,
+                "Скругление углов секторов в DIP. 0 — исходная форма."));
+            pane.Children.Add(AppearanceField(2,"Зазоры",RingAppearance.MinGap,RingAppearance.MaxGap,appearance.GapPercent,
+                "Расстояние между секторами относительно исходного зазора."));
+            pane.Children.Add(AppearanceField(3,"Прозрачность",RingAppearance.MinOpacity,RingAppearance.MaxOpacity,appearance.OpacityPercent,
+                "100% — без прозрачности; меньшее значение пропускает фон."));
+            var rule=new Border {Height=1,Margin=new Thickness(0,10,0,9)};
+            Ref(rule,Border.BackgroundProperty,"Line");pane.Children.Add(rule);
+            resetAppearanceButton=MakeButton("Сбросить внешний вид",ResetAppearance);
+            resetAppearanceButton.HorizontalAlignment=HorizontalAlignment.Left;
+            resetAppearanceButton.ToolTip="Вернуть 100%, 0 DIP, 100% и 100%; команды, профили и тема останутся как есть.";
+            AutomationProperties.SetAutomationId(resetAppearanceButton,"ResetRingAppearance");
+            pane.Children.Add(resetAppearanceButton);
+            return Card(pane);
+        }
+
+        UIElement AppearanceField(int index,string caption,int min,int max,int value,string help)
+        {
+            var field=new StackPanel {Margin=new Thickness(0,7,0,1)};
+            var line=new Grid();
+            line.ColumnDefinitions.Add(new ColumnDefinition());
+            line.ColumnDefinitions.Add(new ColumnDefinition {Width=GridLength.Auto});
+            var label=Label(caption,13,"Text",FontWeights.SemiBold);
+            label.VerticalAlignment=VerticalAlignment.Center;line.Children.Add(label);
+            var stat=new Border {CornerRadius=new CornerRadius(5),Padding=new Thickness(6,2,6,2),Margin=new Thickness(4,0,0,0)};
+            Ref(stat,Border.BackgroundProperty,"Active");
+            var number=Label("",11,"Accent",FontWeights.SemiBold);
+            number.TextWrapping=TextWrapping.NoWrap;stat.Child=number;appearanceNumbers[index]=number;
+            Place(line,stat,1);field.Children.Add(line);
+            var slider=new Slider {Minimum=min,Maximum=max,Value=value,Height=27,Orientation=Orientation.Horizontal,
+                IsSnapToTickEnabled=true,IsMoveToPointEnabled=true,TickFrequency=1,SmallChange=1,LargeChange=5,
+                Template=AppearanceTrack.Value,ToolTip=help};
+            AutomationProperties.SetName(slider,caption);
+            AutomationProperties.SetHelpText(slider,help);
+            AutomationProperties.SetAutomationId(slider,new[]{"RingAppearanceSize","RingAppearanceCorners","RingAppearanceGaps","RingAppearanceOpacity"}[index]);
+            appearanceSliders[index]=slider;
+            slider.ValueChanged+=(_,__)=>ReadAppearanceSliders();
+            field.Children.Add(slider);
+            return field;
+        }
+
+        static readonly Lazy<ControlTemplate> AppearanceTrack=new Lazy<ControlTemplate>(()=>
+            (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+                @"<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                  xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type Slider}'>
+                     <Grid Background='Transparent'>
+                      <Border Height='4' CornerRadius='2' Background='{DynamicResource CrLine}' VerticalAlignment='Center'/>
+                      <Track x:Name='PART_Track' Orientation='Horizontal'>
+                       <Track.DecreaseRepeatButton>
+                        <RepeatButton Command='{x:Static Slider.DecreaseLarge}' Focusable='False'>
+                         <RepeatButton.Template><ControlTemplate TargetType='{x:Type RepeatButton}'>
+                           <Grid Background='Transparent'><Border Height='4' CornerRadius='2' Background='{DynamicResource CrAccent}' VerticalAlignment='Center'/></Grid>
+                         </ControlTemplate></RepeatButton.Template>
+                        </RepeatButton>
+                       </Track.DecreaseRepeatButton>
+                       <Track.Thumb>
+                        <Thumb Width='16' Height='16'>
+                         <Thumb.Template><ControlTemplate TargetType='{x:Type Thumb}'>
+                          <Border x:Name='Dot' CornerRadius='8' Background='{DynamicResource CrAccent}' BorderBrush='{DynamicResource CrPanel}' BorderThickness='1'/>
+                          <ControlTemplate.Triggers>
+                           <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Dot' Property='BorderBrush' Value='{DynamicResource CrText}'/></Trigger>
+                          </ControlTemplate.Triggers>
+                         </ControlTemplate></Thumb.Template>
+                        </Thumb>
+                       </Track.Thumb>
+                       <Track.IncreaseRepeatButton>
+                        <RepeatButton Command='{x:Static Slider.IncreaseLarge}' Focusable='False'>
+                         <RepeatButton.Template><ControlTemplate TargetType='{x:Type RepeatButton}'><Grid Background='Transparent'/></ControlTemplate></RepeatButton.Template>
+                        </RepeatButton>
+                       </Track.IncreaseRepeatButton>
+                      </Track>
+                     </Grid>
+                   </ControlTemplate>"));
+
+        void ReadAppearanceSliders()
+        {
+            if(assigningAppearance||appearanceSliders.Any(s=>s==null))return;
+            appearance.SizePercent=(int)Math.Round(appearanceSliders[0].Value);
+            appearance.CornerRadius=(int)Math.Round(appearanceSliders[1].Value);
+            appearance.GapPercent=(int)Math.Round(appearanceSliders[2].Value);
+            appearance.OpacityPercent=(int)Math.Round(appearanceSliders[3].Value);
+            RefreshAppearance();
+        }
+
+        void ResetAppearance()
+        {
+            appearance=RingAppearance.Defaults();
+            assigningAppearance=true;
+            try
+            {
+                appearanceSliders[0].Value=appearance.SizePercent;appearanceSliders[1].Value=appearance.CornerRadius;
+                appearanceSliders[2].Value=appearance.GapPercent;appearanceSliders[3].Value=appearance.OpacityPercent;
+            }
+            finally{assigningAppearance=false;}
+            RefreshAppearance();
+        }
+
+        void RefreshAppearance()
+        {
+            if(appearanceNumbers.Any(n=>n==null))return;
+            int side=(int)Math.Round(RingWindow.Side*appearance.SizePercent/100.0);
+            appearanceNumbers[0].Text=appearance.SizePercent+"% · "+side+" DIP";
+            appearanceNumbers[1].Text=appearance.CornerRadius+" DIP";
+            appearanceNumbers[2].Text=appearance.GapPercent+"%";
+            appearanceNumbers[3].Text=appearance.OpacityPercent+"%";
+            ring.SetAppearance(appearance.Copy());
+            ResizeAppearancePreview();
+        }
+
+        void ResizeAppearancePreview()
+        {
+            double width=previewStage.ActualWidth>0?previewStage.ActualWidth:282;
+            // Keep the 80..150% ratio in a stable frame so neither card nor geometry jumps.
+            double cap=Math.Min(302,Math.Max(1,width));
+            if(Math.Abs(previewStage.Height-cap)>0.05)previewStage.Height=cap;
+            double side=Math.Round(cap*appearance.SizePercent/RingAppearance.MaxSize,1);
+            if(Math.Abs(previewBox.Width-side)>0.05||double.IsNaN(previewBox.Width))previewBox.Width=previewBox.Height=side;
+        }
+
+        void ShowSettingsTab(bool looks)
+        {
+            bool changed=showingAppearance!=looks;
+            if(changed)
+            {
+                if(capturing||customArming)FinishCapture(null);
+                if(sectors!=null)ReadEditor();
+            }
+            showingAppearance=looks;
+            var commandVisibility=looks?Visibility.Collapsed:Visibility.Visible;
+            commandEditorCard.Visibility=commandVisibility;
+            shortcutCard.Visibility=commandVisibility;
+            ringCountRow.Visibility=commandVisibility;
+            resetCommandsButton.Visibility=commandVisibility;
+            appearanceEditorCard.Visibility=looks?Visibility.Visible:Visibility.Collapsed;
+            mapTitle.Text=looks?"Предпросмотр":"Секторы";
+            mapInfo.Text=looks?"Смотри изменения вживую.":"Выбери сектор. Скрытые команды сохраняются.";
+            MarkSettingsTab(commandsTab,!looks);MarkSettingsTab(appearanceTab,looks);
+            UpdateSectionHints();
+            if(changed)settingsScroll.ScrollToTop();
+        }
+
+        static void MarkSettingsTab(Button button,bool current)
+        {
+            Ref(button,BackgroundProperty,current?"Active":"Button");Ref(button,BorderBrushProperty,current?"Accent":"Line");
+            Ref(button,ForegroundProperty,current?"Accent":"Text");
+            AutomationProperties.SetItemStatus(button,current?"Открытая вкладка":"Доступная вкладка");
+        }
+
+        void UpdateSectionHints()
+        {
+            if(showingAppearance)
+            {
+                ringGuide.Text="Предпросмотр вписывается в панель; масштаб кольца меняется пропорционально.";
+                footerHint.Text="Внешний вид применяется после сохранения.";
+            }
+            else
+            {
+                ringGuide.Text=activeCount>9?"1–9 на клавиатуре; 10–12 доступны стрелками и мышью":
+                    "Клавиши 1–"+activeCount+" выбирают сектор.";
+                footerHint.Text="Секторов: "+activeCount+" · изменения применяются после сохранения";
+            }
+        }
+
 
         void SetTheme(string id)
         {
@@ -520,9 +719,7 @@ namespace CommandRing
             finally {assigning=false;}
             ring.UpdateSlots(previews,activeCount);
             ring.SetSelected(selected);
-            ringGuide.Text=activeCount>9?"1–9 или стрелки; 10–12 доступны стрелками и мышью":
-                "Стрелки или клавиши 1–"+activeCount+" выбирают сектор";
-            footerHint.Text="Секторов: "+activeCount+" · изменения применятся после сохранения";
+            UpdateSectionHints();
             AutomationProperties.SetName(ring,"Выбор сектора кольца. Активных: "+activeCount+
                 ". Стрелки или цифры до девяти выбирают сектор для редактирования.");
         }
@@ -922,7 +1119,7 @@ namespace CommandRing
                     "Жест на колёсике",MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes) return;
             SaveProfileDraft();
             var candidate=new RingConfig {Hotkey=binding,GestureHotkey=gestureBinding,Theme=themeId,
-                ActiveCount=generalCount,Slots=generalSlots,
+                ActiveCount=generalCount,Slots=generalSlots,Appearance=appearance.Copy(),
                 ExcludedPrograms=excludedPrograms.ToArray(),Profiles=profiles.Count==0?null:profiles.Select(p=>p.Copy()).ToArray()};
             var message=save(candidate);
             if(message==null) Close(); else ShowError(message);
@@ -983,6 +1180,16 @@ namespace CommandRing
             ApplyProfilePrograms(programs,editingProfile<0?null:profiles[editingProfile].Program);
         }
         internal void TestSave()=>TrySave();
+        internal void TestAppearanceTab(bool value)=>(value?appearanceTab:commandsTab).RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,value?appearanceTab:commandsTab));
+        internal bool TestIsAppearance=>showingAppearance&&appearanceEditorCard.Visibility==Visibility.Visible;
+        internal RingSurface TestSharedPreview=>ring;
+        internal double TestPreviewDiameter=>previewBox.Width;
+        internal RingAppearance TestAppearanceDraft=>appearance.Copy();
+        internal string TestAppearanceLabel(int i)=>appearanceNumbers[i].Text;
+        internal Slider TestAppearanceSlider(int i)=>appearanceSliders[i];
+        internal double TestAvailablePreviewWidth=>previewStage.ActualWidth;
+        internal ScrollViewer TestAppearanceScroll=>settingsScroll;
+        internal void TestResetAppearance()=>resetAppearanceButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent,resetAppearanceButton));
         internal void TestSetExcludedPrograms(params string[] programs)
         {
             excludedPrograms=Rules.NormalizeExcludedPrograms(programs);UpdateExclusions();

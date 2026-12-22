@@ -24,6 +24,21 @@ namespace CommandRing
         {
             AppContext.SetSwitch("Switch.System.Windows.DoNotScaleForDpiChanges", false);
 #if VALIDATE
+            if (args.Length == 2 && args[0] == "--qa-appearance-render")
+            {
+                Environment.ExitCode = AppearanceRenderValidation.Run(args[1]);
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--qa-appearance-settings")
+            {
+                Environment.ExitCode = AppearanceSettingsValidation.Run(args[1]);
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--qa-appearance-storage")
+            {
+                Environment.ExitCode = AppearanceStorageValidation.Run(args[1]);
+                return;
+            }
             if (args.Length == 2 && args[0] == "--qa-motion")
             {
                 Environment.ExitCode = MotionValidation.Run(args[1]);
@@ -242,7 +257,7 @@ namespace CommandRing
             // Resolve once using the actual target captured before the popup takes focus.
             // Keep the selected commands pinned to that window until the popup closes.
             var visible=config.Profiles?.Length>0 && target.Valid ? config.SlotsFor(exclusions.ProgramAt(target.Handle)) : config.ActiveSlots;
-            var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken);
+            var popup=new RingWindow(visible,pointer,target.Valid,SettingsTheme.Resolve(config.Theme),heldToken,config.EffectiveAppearance);
             popup.Picked=(window,index)=>
             {
                 if(index>=0 && index<visible.Length)Dispatch(window,visible[index],target);
